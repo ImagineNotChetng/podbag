@@ -216,6 +216,9 @@ else
     leader=$(docker node ls --filter role=manager --format '{{.ID}} {{.ManagerStatus}}' | awk '$2=="Leader" {print $1}')
     leader_addr=$(docker node inspect "$leader" --format '{{.ManagerStatus.Addr}}')
     observer="$lab/docker.sock"
+    third_socket="$lab/third-run/swarmkit/api.sock"
+    writer=third_node
+    writer_socket="$third_socket"
     case "$leader_addr" in
         192.0.2.10:2377)
             pid=$(cat "$lab/docker.pid")
@@ -230,22 +233,27 @@ else
             ;;
         192.0.2.12:2377)
             pid=$(cat "$lab/third-run/swarmkit/owner.pid")
-            returning="$lab/third-run/swarmkit/api.sock"
+            returning="$third_socket"
+            writer="$podbag"
+            writer_socket="$PODBAG_RUNTIME_DIR/swarmkit/api.sock"
             [[ $(readlink "/proc/$pid/exe") == *podbag-swarmkit* ]]
             ;;
         *) echo "Unknown manager address: $leader_addr" >&2; exit 1 ;;
     esac
     kill -STOP "$pid"
+    # The two surviving managers can learn about the election at different times.
+    leader_id() {
+        curl -fsS --max-time 2 --unix-socket "$1" http://localhost/v1.47/nodes 2>/dev/null |
+            jq -er '[.[] | select(.ManagerStatus.Leader == true) | .ID] | select(length == 1) | .[0]'
+    }
     elected() {
-        curl -fsS --max-time 2 --unix-socket "$observer" http://localhost/v1.47/nodes 2>/dev/null |
-            jq -e --arg old "$leader" 'any(.[]; .ManagerStatus.Leader == true and .ID != $old)' >/dev/null
+        local observed current
+        observed=$(leader_id "$observer") || return 1
+        current=$(leader_id "$writer_socket") || return 1
+        [[ -n $observed && $observed != "$leader" && $observed == "$current" ]]
     }
     wait_for elected
-    if [[ $leader_addr == 192.0.2.12:2377 ]]; then
-        "$podbag" swarm update --task-history-limit 12
-    else
-        third_node swarm update --task-history-limit 12
-    fi
+    "$writer" swarm update --task-history-limit 12
     replicated() {
         curl -fsS --max-time 2 --unix-socket "$1" http://localhost/v1.47/swarm 2>/dev/null |
             jq -e '.Spec.Orchestration.TaskHistoryRetentionLimit == 12' >/dev/null
