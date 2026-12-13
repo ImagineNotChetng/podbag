@@ -120,7 +120,7 @@ pub mod windows;
 #[doc(hidden)]
 pub mod wsl;
 
-pub use container::{Container, Output, Running};
+pub use container::{Container, Output, Running, check_name as check_container_name};
 #[cfg(unix)]
 pub use containers::{
     ContainerHandle, ContainerInfo, CopyOut, ExecOptions, LogFollower, LogLine, MountInfo, Stream,

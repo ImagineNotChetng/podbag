@@ -213,7 +213,7 @@ fn proto(p: &PortMapping) -> &'static str {
 
 /// `{"80/tcp": [{"HostIp": …, "HostPort": …}]}`. As configured (`configured`: an
 /// unspecified address or port 0 shows as ""), or as bound while running.
-fn bound_ports(ports: &[PortMapping], configured: bool) -> Value {
+pub fn bound_ports(ports: &[PortMapping], configured: bool) -> Value {
     let mut out = serde_json::Map::new();
     for p in ports {
         let key = format!("{}/{}", p.container_port, proto(p));

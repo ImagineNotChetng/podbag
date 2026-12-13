@@ -203,25 +203,40 @@ impl Client {
             status: 400,
             message,
         })?;
+        self.run_config(spec.name.trim(), &spec.config())
+    }
+
+    /// Start a Docker API config and free the name if startup fails.
+    pub fn run_config(&self, name: &str, config: &Value) -> Result<String> {
+        let id = self.create_container(name, config)?;
+        match self.container_action(&id, "start") {
+            Ok(()) => Ok(id),
+            Err(mut error) => {
+                if let Err(cleanup) = self.remove(Kind::Containers, &id, true) {
+                    error
+                        .message
+                        .push_str(&format!(", cannot remove {id}: {cleanup}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Create a container from a Docker API config without starting it.
+    pub fn create_container(&self, name: &str, config: &Value) -> Result<String> {
         let mut path = String::from("/containers/create");
-        let name = spec.name.trim();
         if !name.is_empty() {
             path.push_str(&format!("?name={}", encode(name)));
         }
-        let created = self.call("POST", &path, Some(&spec.config()))?;
-        let id = created["Id"]
+        let created = self.call("POST", &path, Some(config))?;
+        created["Id"]
             .as_str()
             .filter(|id| !id.is_empty())
+            .map(str::to_owned)
             .ok_or_else(|| ApiError {
                 status: 0,
                 message: "the engine gave no container id".into(),
-            })?
-            .to_string();
-        if let Err(e) = self.container_action(&id, "start") {
-            let _ = self.remove(Kind::Containers, &id, true);
-            return Err(e);
-        }
-        Ok(id)
+            })
     }
 }
 

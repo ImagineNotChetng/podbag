@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
-//! The public `podbag compose` command with the real Docker Compose plugin.
-//! Skipped with a message when the docker CLI has no compose plugin.
+//! Compose projects with Podbag alone and with the installed Docker Compose plugin.
 
 mod common;
 use common::api::*;
@@ -334,4 +333,42 @@ networks:
     let first = p.ids();
     p.compose_ok(&["up", "-d"]);
     assert_eq!(p.ids(), first);
+}
+
+#[test]
+fn native_project_uses_only_podbag() {
+    let mut p = project(
+        "services:
+  web:
+    image: IMAGE
+    command: [sleep, '300']
+    volumes: [data:/srv]
+    depends_on: [db]
+  db:
+    image: IMAGE
+    command: [sleep, '300']
+volumes:
+  data: {}
+",
+    );
+    p.sb.env
+        .push(("PODBAG_COMPOSE_PROVIDER".into(), "native".into()));
+    p.compose_ok(&["up", "-d"]);
+    let list = ["ps", "--format", "{{.Service}} {{.ID}}"];
+    let first = p.compose_ok(&list);
+    assert_eq!(first.lines().count(), 2, "{first}");
+    p.compose_ok(&["up", "-d"]);
+    assert_eq!(p.compose_ok(&list), first);
+    p.compose_ok(&["exec", "-T", "web", "ping", "-c1", "-W2", "db"]);
+    p.compose_ok(&["exec", "-T", "web", "touch", "/srv/marker"]);
+    let failed = p.compose(&["exec", "-T", "web", "sh", "-c", "exit 23"]);
+    assert_eq!(failed.status.code(), Some(23), "{}", stderr(&failed));
+    p.compose_ok(&["down", "-t", "0"]);
+    p.compose_ok(&["up", "-d"]);
+    p.compose_ok(&["exec", "-T", "web", "test", "-f", "/srv/marker"]);
+    p.compose_ok(&["down", "-v", "-t", "0"]);
+    assert!(
+        p.compose_ok(&["ps", "-a", "--format", "{{.ID}}"])
+            .is_empty()
+    );
 }

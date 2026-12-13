@@ -28,7 +28,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:ratatui-image", "dep:image", "dep:shlex", "dep:sys-locale", "dep:rmcp", "dep:unicode-width", "dashboard"]
+cli = ["dep:auto-launch", "dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:carapace_spec_clap", "dep:ratatui", "dep:ratatui-image", "dep:image", "dep:shlex", "dep:yaml_serde", "dep:sys-locale", "dep:rmcp", "dep:unicode-width", "dashboard"]
 dashboard = ["dep:tiny_http", "dep:open", "dep:unicode-normalization"]
 # macOS: the binary carries the VM's guest files from target/vm (or PODBAG_GUEST_DIR),
 # built first with `dev/vm.sh run dev/macos/build-guest.sh`.
@@ -67,6 +67,9 @@ csv = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 auto-launch = { version = "0.6", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+yaml_serde = { version = "0.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 shlex = { version = "2", optional = true }

@@ -75,17 +75,17 @@ fn version_prints_package_version() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn help_lists_compose_and_its_dependency() {
-    let out = Command::new(BIN).arg("--help").output().unwrap();
+fn help_lists_both_compose_providers() -> std::io::Result<()> {
+    let out = Command::new(BIN).arg("--help").output()?;
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Run Docker Compose against Podbag"));
 
-    let out = Command::new(BIN)
-        .args(["help", "compose"])
-        .output()
-        .unwrap();
+    let out = Command::new(BIN).args(["help", "compose"]).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Docker CLI with the Compose plugin"));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("PODBAG_COMPOSE_PROVIDER=native"), "{help}");
+    assert!(help.contains("Docker Compose plugin"), "{help}");
+    Ok(())
 }
 
 #[test]

@@ -1172,32 +1172,53 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
 
 ### Docker Compose
 
-On Linux and macOS, `podbag compose` runs the Docker CLI with its Compose plugin.
-It sends requests to Podbag's default Docker API socket and leaves the current Docker
-context unchanged. Install the Docker CLI and Compose plugin first. On Linux, run
-`podbag system service --timeout 0` in another terminal or enable the systemd socket.
-On macOS, the Podbag VM or its standby provides the socket. Use `podbag vm start` if
-neither is running.
+On Linux and macOS, Podbag can run an image-based Compose project on its own.
+If `docker compose version` succeeds, `podbag compose` keeps using that plugin.
+Otherwise it uses the built-in commands. Both use Podbag's socket and leave the
+current Docker context unchanged.
+
+To use the built-in commands even with Docker installed, run:
 
 ```sh
+export PODBAG_COMPOSE_PROVIDER=native
 podbag compose version
-podbag compose -f compose.yaml up -d
-podbag compose -f compose.yaml ps
-podbag compose -f compose.yaml down -v
+podbag compose config --services
+podbag compose up -d
+podbag compose ps
+podbag compose logs
+podbag compose down
 ```
 
-- Use `podbag compose --help` for Compose options. File discovery, project options and
-  environment files follow Docker Compose.
-- `up`, `down` (`-v`), `ps`, `logs`, `exec` and `run` work through the Docker API.
-- Supports the project's networks and volumes, several networks per service, service and
-  container names, `depends_on` with `condition: service_healthy`, restart policies and
-  health checks.
+The built-in commands start Podbag's service on Linux or its VM on macOS as needed.
+`version` and `config` work offline. Keep the same provider throughout a project's
+lifetime. Each provider manages its own resources.
+
+- Use `-f FILE` for a single file. By default Podbag looks in the current directory
+  and its parents for `compose.yaml`, `compose.yml`, `docker-compose.yaml` or
+  `docker-compose.yml`. Set the project name with `-p NAME`, `COMPOSE_PROJECT_NAME`
+  or top-level `name`. Otherwise Podbag derives it from the project directory.
+- `up -d` pulls missing images and starts one container per service in dependency
+  order. It reuses unchanged containers. Run `down` before changing the file.
+  `down` removes project containers and networks. Add `-v` to remove named volumes.
+- `exec SERVICE COMMAND` runs in a service container. `run --rm SERVICE COMMAND`
+  starts its dependencies and runs a temporary container without publishing ports.
+- Services support `image`, `command`, `entrypoint`, `container_name`, `hostname`,
+  `user`, `working_dir`, `read_only`, `environment`, short-form `ports`, bind mounts
+  and named volumes, `tmpfs` lists, network lists, `restart`, `stop_grace_period`,
+  health checks and `depends_on` with `service_started` or `service_healthy`.
+  A health wait lasts up to two minutes. Declare networks and volumes with empty
+  settings. Relative bind paths start at the Compose file's directory.
+- Use `PODBAG_COMPOSE_PROVIDER=docker` for Docker Compose features such as builds,
+  attached `up`, multiple files, profiles, variable interpolation and environment
+  files. This requires the Docker CLI with its Compose plugin. Start
+  `podbag system service --timeout 0` or enable socket activation on Linux.
+  On macOS, run `podbag vm start` if neither the VM nor its standby is running.
+  Use `podbag compose --help` to see the selected provider's options.
 - By default, names live in each container's `/etc/hosts`. When replicas share a name,
   the first one answers. The optional embedded DNS resolver returns every matching
   address for direct DNS queries.
-- `podbag compose build` works with the classic builder (see below), or with a buildx
-  builder (`--builder`).
-
+- With the plugin, `podbag compose build` works with the classic builder (see below)
+  or a buildx builder (`--builder`).
 - Compose's `stop_grace_period` is saved in `Config.StopTimeout`. Stop and restart
   use it unless the caller supplies a timeout. With neither setting, podbag waits
   10 seconds. A zero timeout allows immediate killing; a negative timeout waits
