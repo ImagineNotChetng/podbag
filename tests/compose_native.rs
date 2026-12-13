@@ -14,6 +14,7 @@ fn compose(dir: &Path) -> Command {
         .arg("compose")
         .env("PATH", dir)
         .env_remove("COMPOSE_FILE")
+        .env_remove("COMPOSE_PROFILES")
         .env_remove("COMPOSE_PROJECT_NAME")
         .env("PODBAG_COMPOSE_PROVIDER", "native")
         .env("PODBAG_MAC_HOME", dir)
@@ -60,6 +61,31 @@ fn invalid_files_fail_before_engine_startup() -> Result {
     let dir = tempfile::tempdir()?;
     for (services, reason) in [
         ("{}", "no services"),
+        (
+            "{a: {image: alpine, profiles: ['-bad']}}",
+            "invalid profile",
+        ),
+        ("{a: {image: alpine, env_file: missing.env}}", "missing.env"),
+        (
+            "{a: {image: alpine, env_file: [{path: ., required: false}]}}",
+            "service a",
+        ),
+        (
+            "{a: {image: alpine, depends_on: [b]}, b: {image: alpine, profiles: [dev]}}",
+            "dependency b is disabled",
+        ),
+        (
+            "{a: {build: 'https://example.org/app.git#main:../outside'}}",
+            "Git subdirectory",
+        ),
+        (
+            "{a: {build: {context: 'https://example.org/a.tar', dockerfile: /outside}}}",
+            "inside the remote context",
+        ),
+        (
+            "{a: {build: 'ftp://example.org/a.tar'}}",
+            "unsupported build context",
+        ),
         (
             "{a: {build: {unsupported: true}}}",
             "unknown field `unsupported`",
@@ -208,6 +234,17 @@ services:
     Ok(())
 }
 
+fn builder(dir: &Path) -> std::io::Result<Command> {
+    let path = dir.join("builder");
+    match fs::set_permissions(&path, fs::Permissions::from_mode(0o755)) {
+        Ok(()) => (),
+        Err(error) => return Err(error),
+    }
+    let mut cmd = compose(dir);
+    cmd.env("PODBAG_BIN", path);
+    Ok(cmd)
+}
+
 #[test]
 fn build_uses_merged_arguments_and_propagates_failure() -> Result {
     let dir = match fixture(&[
@@ -233,26 +270,22 @@ fn build_uses_merged_arguments_and_propagates_failure() -> Result {
         Ok(dir) => dir,
         Err(error) => return Err(error.into()),
     };
-    let builder = dir.path().join("builder");
-    match fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)) {
-        Ok(()) => (),
+    let mut cmd = match builder(dir.path()) {
+        Ok(cmd) => cmd,
         Err(error) => return Err(error.into()),
-    }
-    let mut cmd = compose(dir.path());
-    cmd.env("PODBAG_BIN", builder)
-        .env_remove("HELLO_452")
-        .args([
-            "-p",
-            "demo",
-            "-f",
-            "first.yml",
-            "-f",
-            "last.yml",
-            "--env-file",
-            "first.env",
-            "--env-file",
-            "last.env",
-        ]);
+    };
+    cmd.env_remove("HELLO_452").args([
+        "-p",
+        "demo",
+        "-f",
+        "first.yml",
+        "-f",
+        "last.yml",
+        "--env-file",
+        "first.env",
+        "--env-file",
+        "last.env",
+    ]);
     let out = match cmd.args(["build", "--no-cache", "--pull", "api"]).output() {
         Ok(out) => out,
         Err(error) => return Err(error.into()),
@@ -300,5 +333,290 @@ fn reject_invalid_input_before_an_override_can_hide_it() -> Result {
         error.contains("base.yaml") && error.contains("image required"),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn profiles_filter_services_before_loading_environment_files() -> Result {
+    let dir = match fixture(&[
+        (
+            "compose.yml",
+            r#"
+services:
+  app: {image: alpine}
+  debug: {image: alpine, profiles: [dev, tools]}
+  jobs: {image: alpine, profiles: [ci], env_file: ci.env}
+"#,
+        ),
+        ("ci.env", "MODE=ci"),
+    ]) {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    for (profiles, args, expected) in [
+        ("", &["config", "--profiles"][..], "ci\ndev\ntools\n"),
+        ("", &["config", "--services"], "app\n"),
+        ("tools,ci", &["config", "--services"], "app\ndebug\njobs\n"),
+        (
+            "ci",
+            &["--profile", "dev", "config", "--services"],
+            "app\ndebug\n",
+        ),
+        (
+            "",
+            &[
+                "--profile",
+                "tools",
+                "--profile",
+                "ci",
+                "config",
+                "--services",
+            ],
+            "app\ndebug\njobs\n",
+        ),
+        (
+            "",
+            &["--profile", "*", "config", "--services"],
+            "app\ndebug\njobs\n",
+        ),
+    ] {
+        let out = match compose(dir.path())
+            .env("COMPOSE_PROFILES", profiles)
+            .args(args)
+            .output()
+        {
+            Ok(out) => out,
+            Err(error) => return Err(error.into()),
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn service_environment_is_scoped_and_ordered_across_overrides() -> Result {
+    let dir = match fixture(&[
+        (".env", "PROJECT_452=project\nCOMPOSE_PROFILES=dev\n"),
+        (
+            "compose.yml",
+            r#"
+services:
+  app:
+    profiles: [dev]
+    env_file: first.env
+    environment: [EMPTY=, MODE=explicit, UNSET_452]
+  other: {image: alpine, env_file: other.env}
+  skipped: {image: alpine, profiles: [ci], env_file: missing.env}
+"#,
+        ),
+        (
+            "compose.override.yaml",
+            r#"
+services:
+  app:
+    image: alpine
+    env_file: [{path: absent, required: false}, second.env, {path: raw.env, format: raw}]
+"#,
+        ),
+        (
+            "first.env",
+            "MODE=first\nEMPTY=old\nCOLOR_452=red\nDROP=1\nUNSET_452=old\n",
+        ),
+        (
+            "second.env",
+            "COLOR_452=blue\nMSG=$PROJECT_452-$COLOR_452\nMODE=last\nDROP\n",
+        ),
+        ("raw.env", "RAW=\"$COLOR_452\" # keep\n"),
+        ("other.env", "OTHER=$PROJECT_452\n"),
+    ]) {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    let child = dir.path().join("child");
+    match fs::create_dir(&child) {
+        Ok(()) => (),
+        Err(error) => return Err(error.into()),
+    }
+    let out = match compose(&child)
+        .env_remove("UNSET_452")
+        .env_remove("PROJECT_452")
+        .arg("config")
+        .output()
+    {
+        Ok(out) => out,
+        Err(error) => return Err(error.into()),
+    };
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = match yaml_serde::from_slice::<serde_json::Value>(&out.stdout) {
+        Ok(doc) => doc,
+        Err(error) => return Err(error.into()),
+    };
+    let expected = serde_json::json!({"EMPTY":"","MODE":"explicit","COLOR_452":"blue",
+        "MSG":"project-blue","UNSET_452":null,"RAW":"\"$COLOR_452\" # keep"});
+    assert_eq!(doc.pointer("/services/app/environment"), Some(&expected));
+    assert_eq!(
+        doc.pointer("/services/other/environment"),
+        Some(&serde_json::json!({"OTHER":"project"}))
+    );
+    assert!(doc.pointer("/services/app/env_file").is_none());
+    assert!(doc.pointer("/services/skipped").is_none());
+    Ok(())
+}
+
+#[test]
+fn explicit_build_fetches_only_the_requested_git_tree_and_checks_git_exit() -> Result {
+    let dir = match fixture(&[
+        (
+            "compose.yml",
+            r#"
+name: test
+services:
+  app:
+    build:
+      context: https://example.org/repo.git#v2:src
+      dockerfile: ci/Containerfile
+    profiles: [dev]
+  sibling: {build: ., profiles: [dev], env_file: missing.env}
+"#,
+        ),
+        ("builder", "#!/bin/sh\nprintf '%s\\n' \"$*\"\n/bin/cat\n"),
+        (
+            "git",
+            r#"#!/bin/sh
+case "$1" in
+  init) exit 0 ;;
+  fetch)
+    case "$*" in
+      *" -- https://example.org/repo.git v2") exit "$FETCH_STATUS" ;;
+      *) exit 92 ;;
+    esac ;;
+  archive) printf '%s\n' "$*" ;;
+  *) exit 93 ;;
+esac
+"#,
+        ),
+    ]) {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    match fs::set_permissions(dir.path().join("git"), fs::Permissions::from_mode(0o755)) {
+        Ok(()) => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut cmd = match builder(dir.path()) {
+        Ok(cmd) => cmd,
+        Err(error) => return Err(error.into()),
+    };
+    cmd.args(["build", "app"]);
+    let out = match cmd.env("FETCH_STATUS", "0").output() {
+        Ok(out) => out,
+        Err(error) => return Err(error.into()),
+    };
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        b"build --tag test-app --file ci/Containerfile -\narchive --format=tar FETCH_HEAD:src\n"
+    );
+    let out = match cmd.env("FETCH_STATUS", "19").output() {
+        Ok(out) => out,
+        Err(error) => return Err(error.into()),
+    };
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("git fetch failed") && error.contains("19"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn http_context_reaches_the_builder_only_after_a_successful_download() -> Result {
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    let dir = match fixture(&[
+        (
+            "compose.yml",
+            "name: test\nservices: {web: {build: '$URL_452'}}",
+        ),
+        ("builder", "#!/bin/sh\nprintf '%s\\n' \"$*\"\n/bin/cat\n"),
+    ]) {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    let mut cmd = match builder(dir.path()) {
+        Ok(cmd) => cmd,
+        Err(error) => return Err(error.into()),
+    };
+    cmd.arg("build")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy");
+    for (status, body, failure) in [
+        (200, "FROM scratch\n", None),
+        (200, "", Some("empty HTTP build context")),
+        (404, "missing", Some("404")),
+    ] {
+        let server = match Server::http("127.0.0.1:0") {
+            Ok(server) => server,
+            Err(error) => return Err(error),
+        };
+        cmd.env(
+            "URL_452",
+            format!("http://{}/Dockerfile", server.server_addr()),
+        );
+        let serve = move || match server.recv_timeout(Duration::from_secs(10)) {
+            Ok(Some(request)) => {
+                request.respond(Response::from_string(body).with_status_code(status))
+            }
+            Ok(None) => Err(std::io::Error::other("no request for the build context")),
+            Err(error) => Err(error),
+        };
+        let worker = match std::thread::Builder::new().spawn(serve) {
+            Ok(worker) => worker,
+            Err(error) => return Err(error.into()),
+        };
+        let output = cmd.output();
+        match worker.join() {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err("HTTP fixture failed".into()),
+        }
+        let out = match output {
+            Ok(out) => out,
+            Err(error) => return Err(error.into()),
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match failure {
+            Some(message) => {
+                assert_eq!(out.status.code(), Some(1));
+                assert!(out.stdout.is_empty());
+                assert!(
+                    stderr.contains("context for web") && stderr.contains(message),
+                    "{stderr}"
+                );
+            }
+            None => {
+                assert!(out.status.success(), "{stderr}");
+                assert_eq!(out.stdout, b"build --tag test-web -\nFROM scratch\n");
+            }
+        }
+    }
     Ok(())
 }

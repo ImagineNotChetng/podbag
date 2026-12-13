@@ -1,25 +1,49 @@
 use super::{Result, files::FileError};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::Chars;
-use yaml_serde::Value;
+use yaml_serde::{Mapping, Value};
 
 #[derive(Default)]
-pub(super) struct Environment(BTreeMap<String, String>);
+pub(super) struct Environment<'a> {
+    values: BTreeMap<String, String>,
+    project: Option<&'a BTreeMap<String, String>>,
+}
 
-impl Environment {
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum EnvFile {
+    Path(PathBuf),
+    Options {
+        path: PathBuf,
+        required: Option<bool>,
+        #[serde(default)]
+        format: Format,
+    },
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Format {
+    #[default]
+    Compose,
+    Raw,
+}
+
+impl Environment<'_> {
     pub fn load(dir: &Path, files: &[PathBuf]) -> Result<Self> {
         let mut vars = Self::default();
         if files.is_empty() {
-            match vars.read(&dir.join(".env"), true) {
+            match vars.read(&dir.join(".env"), true, Format::Compose) {
                 Ok(()) => return Ok(vars),
                 Err(error) => return Err(error),
             }
         }
         for path in files {
-            match vars.read(path, false) {
+            match vars.read(path, false, Format::Compose) {
                 Ok(()) => continue,
                 Err(error) => return Err(error),
             }
@@ -27,7 +51,37 @@ impl Environment {
         Ok(vars)
     }
 
-    fn read(&mut self, path: &Path, optional: bool) -> Result<()> {
+    pub fn service(&self, dir: &Path, files: &[EnvFile], environment: &mut Mapping) -> Result<()> {
+        let mut vars = Environment {
+            values: BTreeMap::new(),
+            project: Some(&self.values),
+        };
+        for file in files {
+            let (path, optional, format) = match file {
+                EnvFile::Path(path) => (path, false, Format::Compose),
+                EnvFile::Options {
+                    path,
+                    required,
+                    format,
+                } => (path, *required == Some(false), *format),
+            };
+            if path.as_os_str().is_empty() {
+                return Err("env_file path is empty".into());
+            }
+            match vars.read(&dir.join(path), optional, format) {
+                Ok(()) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        for (name, value) in vars.values {
+            environment
+                .entry(name.into())
+                .or_insert(Value::String(value));
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, path: &Path, optional: bool, format: Format) -> Result<()> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if optional && error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -40,19 +94,31 @@ impl Environment {
             }
         };
         for line in text.lines() {
-            let line = line.trim();
+            let line = line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let assignment = match line.strip_prefix("export ") {
-                Some(rest) => rest.trim_start(),
-                None => line,
+            let assignment = match (format, line.strip_prefix("export ")) {
+                (Format::Compose, Some(rest)) => rest.trim_start(),
+                _ => line,
             };
             let (name, raw) = match assignment.split_once('=') {
-                Some((name, raw)) if !name.trim().is_empty() => (name.trim(), raw.trim()),
-                _ => return Err(format!("{}: expected NAME=VALUE", path.display()).into()),
+                Some((name, raw)) => (name.trim(), Some(raw)),
+                None if self.project.is_some() => (assignment.trim(), None),
+                None => return Err(format!("{}: expected NAME=VALUE", path.display()).into()),
             };
-            let value = match self.env_value(raw) {
+            if name.is_empty() || name.contains(char::is_whitespace) || name.contains('\0') {
+                return Err(format!("{}: invalid variable name", path.display()).into());
+            }
+            let value = match (format, raw) {
+                (_, None) => {
+                    self.values.remove(name);
+                    continue;
+                }
+                (Format::Raw, Some(raw)) => Ok(raw.to_owned()),
+                (Format::Compose, Some(raw)) => self.env_value(raw.trim()),
+            };
+            let value = match value {
                 Ok(value) => value,
                 Err(source) => {
                     return Err(FileError {
@@ -62,7 +128,7 @@ impl Environment {
                     .into());
                 }
             };
-            self.0.insert(name.into(), value);
+            self.values.insert(name.into(), value);
         }
         Ok(())
     }
@@ -110,9 +176,16 @@ impl Environment {
     }
 
     pub fn lookup(&self, key: &str) -> Result<Option<String>> {
+        let defaults = match self.project {
+            Some(project) => match self.values.get(key) {
+                Some(value) => return Ok(Some(value.clone())),
+                None => project,
+            },
+            None => &self.values,
+        };
         match env::var(key) {
             Ok(value) => Ok(Some(value)),
-            Err(env::VarError::NotPresent) => Ok(self.0.get(key).cloned()),
+            Err(env::VarError::NotPresent) => Ok(defaults.get(key).cloned()),
             Err(error) => Err(error.into()),
         }
     }

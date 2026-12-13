@@ -14,7 +14,12 @@ volumes:
   data: {}
 ",
     )?;
-    Project::load(vec![file.path().into()], &[], Some("test".into()))
+    Project::load(
+        vec![file.path().into()],
+        &[],
+        Some("test".into()),
+        super::Selection::default(),
+    )
 }
 
 #[test]
@@ -91,7 +96,12 @@ fn missing_override_keeps_the_path_and_io_error() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let missing = dir.path().join("missing.yaml");
-    let error = match Project::load(vec![missing.clone()], &[], None) {
+    let error = match Project::load(
+        vec![missing.clone()],
+        &[],
+        None,
+        super::Selection::default(),
+    ) {
         Ok(_) => return Err("accepted missing file".into()),
         Err(error) => error,
     };
@@ -160,5 +170,41 @@ fn failed_replacement_restores_the_previous_container() -> Result<()> {
         "{requests:?}"
     );
     assert!(!requests.iter().any(|r| r.starts_with("DELETE ")));
+    Ok(())
+}
+
+#[test]
+fn targeting_a_service_includes_its_dependencies_and_only_their_resources() -> Result<()> {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    let file = dir.path().join("compose.yml");
+    let source = r#"
+name: test
+services:
+  web: {image: alpine, depends_on: [db], profiles: [dev]}
+  db: {image: alpine, depends_on: [seed], profiles: [dev], volumes: [data:/db]}
+  seed: {image: alpine}
+  other: {image: alpine, profiles: [dev], env_file: missing.env, networks: [ci], volumes: [cache:/srv]}
+networks: {ci: {}}
+volumes: {cache: {}, data: {}}
+"#;
+    match std::fs::write(&file, source) {
+        Ok(()) => (),
+        Err(error) => return Err(error.into()),
+    }
+    let selection = super::Selection {
+        targets: &["web".into()],
+        ..Default::default()
+    };
+    let project = match Project::load(vec![file], &[], None, selection) {
+        Ok(project) => project,
+        Err(error) => return Err(error),
+    };
+    let keys: Vec<_> = project.services.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, ["seed", "db", "web"]);
+    assert_eq!(project.networks, ["default".to_owned()].into());
+    assert_eq!(project.volumes, ["data".to_owned()].into());
     Ok(())
 }

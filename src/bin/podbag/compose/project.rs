@@ -1,4 +1,9 @@
-use super::{Result, build::Build, files};
+use super::{
+    Result,
+    build::Build,
+    files,
+    interpolate::{EnvFile, Environment},
+};
 use podbag::health::{HealthSettings, parse_duration};
 use podbag::image::{reference::Reference, registry::sha256_hex};
 use podbag::{network, restart::RestartPolicy, volume};
@@ -7,13 +12,21 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use yaml_serde::Value as Yaml;
+use yaml_serde::{Mapping, Value as Yaml};
 
 pub(super) const OWNER: &str = "io.podbag.compose.project";
 pub(super) const SERVICE: &str = "io.podbag.compose.service";
 pub(super) const HASH: &str = "io.podbag.compose.config";
 
+#[derive(Default)]
+pub(super) struct Selection<'a> {
+    pub profiles: &'a [String],
+    pub targets: &'a [String],
+    pub list_profiles: bool,
+}
+
 pub(super) struct Project {
+    pub profiles: BTreeSet<String>,
     pub name: String,
     pub services: Vec<Service>,
     pub networks: BTreeSet<String>,
@@ -55,8 +68,9 @@ struct Definition {
     container_name: Option<String>,
     command: Option<Command>,
     entrypoint: Option<Command>,
-    #[serde(deserialize_with = "bindings")]
-    environment: Vec<String>,
+    profiles: Vec<String>,
+    env_file: Vec<EnvFile>,
+    environment: Mapping,
     working_dir: Option<String>,
     hostname: Option<String>,
     user: Option<String>,
@@ -148,18 +162,198 @@ struct ServiceError {
     source: Box<dyn std::error::Error>,
 }
 
+fn valid_profile(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+impl Selection<'_> {
+    fn active_profiles(&self, vars: &Environment<'_>) -> Result<BTreeSet<String>> {
+        let mut active: BTreeSet<_> = self.profiles.iter().cloned().collect();
+        if active.is_empty() {
+            match vars.lookup("COMPOSE_PROFILES") {
+                Ok(Some(names)) => active.extend(
+                    names
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(String::from),
+                ),
+                Ok(None) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        for name in &active {
+            if name != "*" && !valid_profile(name) {
+                return Err(format!("invalid profile {name:?}").into());
+            }
+        }
+        Ok(active)
+    }
+}
+
+impl File {
+    fn select(
+        &mut self,
+        selection: Selection<'_>,
+        vars: &Environment<'_>,
+    ) -> Result<BTreeSet<String>> {
+        let mut profiles = BTreeSet::new();
+        for (key, service) in &self.services {
+            for name in &service.profiles {
+                if !valid_profile(name) {
+                    return Err(format!("{key}: invalid profile {name:?}").into());
+                }
+                profiles.insert(name.clone());
+            }
+        }
+        if selection.list_profiles {
+            self.services.clear();
+            return Ok(profiles);
+        }
+        let mut active = match selection.active_profiles(vars) {
+            Ok(active) => active,
+            Err(error) => return Err(error),
+        };
+        for key in selection.targets {
+            match self.services.get(key) {
+                Some(service) => active.extend(service.profiles.iter().cloned()),
+                None => return Err(format!("unknown service {key}").into()),
+            }
+        }
+        let all = active.contains("*");
+        let enabled = |service: &Definition| {
+            all || service.profiles.is_empty()
+                || service.profiles.iter().any(|p| active.contains(p))
+        };
+        let mut pending: Vec<&str> = selection.targets.iter().map(String::as_str).collect();
+        if pending.is_empty() {
+            for (key, service) in &self.services {
+                if enabled(service) {
+                    pending.push(key);
+                }
+            }
+        }
+        let mut needed = BTreeSet::new();
+        loop {
+            let key = match pending.pop() {
+                Some(key) => key,
+                None => break,
+            };
+            if needed.contains(key) {
+                continue;
+            }
+            match self.services.get(key) {
+                Some(service) if enabled(service) => {
+                    pending.extend(service.depends_on.keys().map(String::as_str))
+                }
+                Some(_) => {
+                    return Err(format!("dependency {key} is disabled by its profiles").into());
+                }
+                None => return Err(format!("unknown service {key}").into()),
+            }
+            needed.insert(key.to_owned());
+        }
+        self.services.retain(|key, _| needed.contains(key));
+        Ok(profiles)
+    }
+
+    fn resolve_services(
+        &mut self,
+        dir: &Path,
+        vars: &Environment<'_>,
+        source: &mut Yaml,
+    ) -> Result<()> {
+        let services = match source.get_mut("services").and_then(Yaml::as_mapping_mut) {
+            Some(services) => services,
+            None => return Err("expected a services mapping".into()),
+        };
+        let filtered = self.services.len() != services.len();
+        if filtered {
+            services.retain(|key, _| key.as_str().is_some_and(|s| self.services.contains_key(s)));
+            let mut networks = BTreeSet::new();
+            let mut volumes = BTreeSet::new();
+            for service in self.services.values() {
+                networks.extend(&service.networks);
+                for mount in &service.volumes {
+                    match mount.split_once(':') {
+                        Some((key, _)) => volumes.insert(key),
+                        None => return Err("use SOURCE:TARGET for volumes".into()),
+                    };
+                }
+            }
+            self.networks.retain(|key, _| networks.contains(key));
+            self.volumes.retain(|key, _| volumes.contains(key.as_str()));
+        }
+        for (key, service) in &mut self.services {
+            if service.env_file.is_empty() {
+                continue;
+            }
+            match vars.service(dir, &service.env_file, &mut service.environment) {
+                Ok(()) => (),
+                Err(source) => {
+                    return Err(ServiceError {
+                        key: key.clone(),
+                        source,
+                    }
+                    .into());
+                }
+            }
+            match services
+                .get_mut(key.as_str())
+                .and_then(Yaml::as_mapping_mut)
+            {
+                Some(fields) => {
+                    fields.remove("env_file");
+                    fields.insert(
+                        "environment".into(),
+                        Yaml::Mapping(service.environment.clone()),
+                    );
+                }
+                None => return Err(format!("missing service {key}").into()),
+            }
+        }
+        if filtered {
+            for (field, active) in [("networks", &self.networks), ("volumes", &self.volumes)] {
+                match source.get_mut(field).and_then(Yaml::as_mapping_mut) {
+                    Some(map) => map.retain(|key, _| {
+                        key.as_str().is_some_and(|name| active.contains_key(name))
+                    }),
+                    None => continue,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Project {
-    pub fn load(paths: Vec<PathBuf>, env_files: &[PathBuf], name: Option<String>) -> Result<Self> {
-        let (dir, source) = match files::load(paths, env_files) {
+    pub fn load(
+        paths: Vec<PathBuf>,
+        env_files: &[PathBuf],
+        name: Option<String>,
+        selection: Selection<'_>,
+    ) -> Result<Self> {
+        let (dir, mut source, vars) = match files::load(paths, env_files) {
             Ok(loaded) => loaded,
             Err(error) => return Err(error),
         };
-        let file = match File::deserialize(&source) {
+        let mut file = match File::deserialize(&source) {
             Ok(file) => file,
             Err(error) => return Err(error.into()),
         };
         if file.services.is_empty() {
             return Err("no services defined".into());
+        }
+        let profiles = match file.select(selection, &vars) {
+            Ok(profiles) => profiles,
+            Err(error) => return Err(error),
+        };
+        match file.resolve_services(&dir, &vars, &mut source) {
+            Ok(()) => (),
+            Err(error) => return Err(error),
         }
         let name = match name
             .map(Into::into)
@@ -191,6 +385,7 @@ impl Project {
         }
         let mut project = Self {
             name,
+            profiles,
             services: Vec::new(),
             networks: file.networks.into_keys().collect(),
             volumes: file.volumes.into_keys().collect(),
@@ -308,11 +503,15 @@ impl Project {
             .transpose()?
             .map(|d| i64::try_from(d.as_nanos().div_ceil(1_000_000_000)))
             .transpose()?;
+        let environment = match bindings(Yaml::Mapping(def.environment)) {
+            Ok(values) => values,
+            Err(error) => return Err(error.into()),
+        };
         let mut config = json!({
             "Image": image,
             "Cmd": def.command.map(Command::args).transpose()?,
             "Entrypoint": def.entrypoint.map(Command::args).transpose()?,
-            "Env": def.environment,
+            "Env": environment,
             "WorkingDir": def.working_dir,
             "User": def.user,
             "Hostname": def.hostname,
@@ -370,9 +569,6 @@ fn ordered_services(mut pending: BTreeMap<String, Service>) -> Result<Vec<Servic
         }
         remaining.insert(key.clone(), service.dependencies.len());
         for dependency in service.dependencies.keys() {
-            if !pending.contains_key(dependency) {
-                return Err(format!("{key} depends on unknown service {dependency}").into());
-            }
             dependents
                 .entry(dependency.clone())
                 .or_default()

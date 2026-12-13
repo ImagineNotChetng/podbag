@@ -1,5 +1,8 @@
+mod context;
+
 use super::Result;
 use super::project::{Project, Service, bindings};
+use context::Context;
 use podbag::client::podbag_program;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -8,7 +11,7 @@ use std::process::{Command, ExitStatus};
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Build {
-    context: PathBuf,
+    context: Context,
     dockerfile: Option<PathBuf>,
     #[serde(deserialize_with = "bindings")]
     args: Vec<String>,
@@ -20,6 +23,11 @@ pub(super) struct Build {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum BuildError {
+    #[error("cannot prepare build context for {service}: {source}")]
+    Context {
+        service: String,
+        source: Box<dyn std::error::Error>,
+    },
     #[error("cannot start the build for {service}: {source}")]
     Launch {
         service: String,
@@ -31,15 +39,21 @@ pub(super) enum BuildError {
 
 impl Build {
     pub fn resolve(&mut self, dir: &Path) -> Result<()> {
-        let context = match self.context.to_str() {
-            Some(path) => path,
-            None => return Err("build context must be UTF-8".into()),
-        };
-        if context.contains("://") || context == "-" {
-            return Err("build.context must be a local directory".into());
+        match &mut self.context {
+            Context::Local(path) => {
+                *path = dir.join(&*path);
+                self.dockerfile = self.dockerfile.take().map(|file| path.join(file));
+                Ok(())
+            }
+            _ if self
+                .dockerfile
+                .as_deref()
+                .is_some_and(|file| !context::relative(file)) =>
+            {
+                Err("dockerfile must be inside the remote context".into())
+            }
+            _ => Ok(()),
         }
-        self.context = dir.join(&self.context);
-        Ok(())
     }
 
     pub fn run(&self, service: &Service, no_cache: bool, pull: bool) -> Result<()> {
@@ -47,7 +61,7 @@ impl Build {
         cmd.args(["build", "--tag", &service.image]);
         match &self.dockerfile {
             Some(path) => {
-                cmd.arg("--file").arg(self.context.join(path));
+                cmd.arg("--file").arg(path);
             }
             None => (),
         }
@@ -68,7 +82,17 @@ impl Build {
         if self.pull || pull {
             cmd.arg("--pull");
         }
-        match cmd.arg(&self.context).status() {
+        match self.context.input(&mut cmd, self.dockerfile.as_deref()) {
+            Ok(()) => (),
+            Err(source) => {
+                return Err(BuildError::Context {
+                    service: service.key.clone(),
+                    source,
+                }
+                .into());
+            }
+        }
+        match cmd.status() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(BuildError::Failed {
                 service: service.key.clone(),

@@ -2,7 +2,6 @@ use super::Result;
 use super::project::{Condition, HASH, OWNER, Project, SERVICE, Service};
 use podbag::client::{ApiError, Client, Kind, podbag_program, registry_auth};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -86,20 +85,8 @@ impl Project {
     }
 
     pub fn up(&self, client: &Client, one_off: Option<&Service>) -> Result<()> {
-        let mut needed = BTreeSet::new();
-        if let Some(target) = one_off {
-            needed.insert(target.key.as_str());
-            for service in self.services.iter().rev() {
-                if needed.contains(service.key.as_str()) {
-                    needed.extend(service.dependencies.keys().map(String::as_str));
-                }
-            }
-        }
         self.resources(client, true, true)?;
         for service in &self.services {
-            if one_off.is_some() && !needed.contains(service.key.as_str()) {
-                continue;
-            }
             for (key, dependency) in &service.dependencies {
                 if dependency.condition == Condition::ServiceHealthy {
                     self.wait_healthy(client, self.service(key)?)?;

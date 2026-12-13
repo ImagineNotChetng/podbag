@@ -1205,14 +1205,30 @@ podbag compose -f compose.yaml -f dev.yaml up -d
   Without either, Podbag searches the current directory and its parents for
   `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and
   loads a matching `.override.yaml` or `.override.yml` when present. Relative bind
-  paths and build contexts start at the first file's directory.
+  paths, local build contexts and service `env_file` paths start at the first
+  file's directory.
 - Podbag expands variables in each file's values before merging. The shell takes
   precedence over the first file's `.env`. Repeat `--env-file PATH` to load specific
   files instead. Later files win. Use single-line `NAME=VALUE` assignments.
   Single quotes preserve literal values. Use `$VAR`, `${VAR}`, `${VAR:-default}`,
   `${VAR:?message}`, `${VAR:+alternative}` or `$$` for a literal dollar sign.
   Omit the colon to distinguish an empty value from an unset variable.
-  `config` prints expanded values, which can include secrets.
+  `config` prints expanded values, including values from service environment
+  files. Use `config -q` to validate without printing secrets.
+- Set `env_file: app.env` on a service to pass variables to its containers.
+  A list loads files in order, including entries appended by override files.
+  Later entries win and `environment` takes precedence even for empty values.
+  Use `{path: dev.env, required: false}` to skip a missing file or
+  `{path: literal.env, format: raw}` to keep quotes and dollar signs as written.
+  Each service has its own environment. These files do not supply variables
+  for expanding the Compose YAML.
+- Services without `profiles` start by default. For `profiles: [dev, debug]`,
+  enable either profile with `podbag compose --profile dev up -d`.
+  Repeat `--profile`, use `--profile '*'` for all profiles or set a comma-separated
+  `COMPOSE_PROFILES` when no flag is given. List names with `config --profiles`.
+  Starting a service by name enables its profiles and starts just that service
+  and its dependencies. Enable any other profiles its dependencies require.
+  Use the same profile flags with `down`.
 - Later files override individual environment variables, build arguments and
   mounts at the same container path. Commands, entrypoints and health check
   tests replace earlier ones. Set the project name with `-p NAME`,
@@ -1220,9 +1236,17 @@ podbag compose -f compose.yaml -f dev.yaml up -d
 - `build [SERVICE...]` uses `podbag build` and accepts `--no-cache` and `--pull`.
   Use `build: ./app` or a mapping with `context`, `dockerfile` (relative to the
   context), `args`, `target`, `network`, `no_cache` and `pull`. Without `image`,
-  Podbag tags the result as `PROJECT-SERVICE`. On macOS, share the build
+  Podbag tags the result as `PROJECT-SERVICE`. On macOS, share the local build
   directory with the VM.
-- `up -d` builds missing local images, pulls other missing images and starts one
+- A remote `build.context` can point to an HTTP(S) tar archive (plain, gzip or
+  zstd, up to 1 GiB) or a text Dockerfile (up to 4 MiB). The latter has an empty
+  context. For a Git repository, install Git and use a URL such as
+  `https://example.org/app.git#main:backend`. The part after `#` selects a
+  branch, tag or commit and an optional subdirectory. Omit it to build from
+  the default branch. Use `git+https://` for repositories without a `.git`
+  suffix. Git submodules are not fetched. For an archive or Git tree, keep
+  `dockerfile` inside the selected context. Only a build fetches remote data.
+- `up -d [SERVICE...]` builds missing images, pulls other missing images and starts one
   container per service in dependency order. `up -d --build` rebuilds first.
   A changed image ID replaces the built service's container. Keep persistent
   data in volumes. Run `down` before changing other container settings.
@@ -1235,9 +1259,8 @@ podbag compose -f compose.yaml -f dev.yaml up -d
   health checks and `depends_on` with `service_started` or `service_healthy`.
   A health wait lasts up to two minutes. Declare networks and volumes with empty
   settings.
-- Use `PODBAG_COMPOSE_PROVIDER=docker` for attached `up`, profiles, remote build
-  contexts and service-level `env_file`. This requires the Docker CLI with its
-  Compose plugin. Start
+- Use `PODBAG_COMPOSE_PROVIDER=docker` for attached `up`. This requires the Docker
+  CLI with its Compose plugin. Start
   `podbag system service --timeout 0` or enable socket activation on Linux.
   On macOS, run `podbag vm start` if neither the VM nor its standby is running.
   Use `podbag compose --help` to see the selected provider's options.

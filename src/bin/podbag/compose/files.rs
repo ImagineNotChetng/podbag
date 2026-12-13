@@ -50,7 +50,10 @@ fn discover() -> Result<Vec<PathBuf>> {
     Err("no Compose file found, use -f FILE".into())
 }
 
-pub(super) fn load(mut paths: Vec<PathBuf>, env_files: &[PathBuf]) -> Result<(PathBuf, Yaml)> {
+pub(super) fn load(
+    mut paths: Vec<PathBuf>,
+    env_files: &[PathBuf],
+) -> Result<(PathBuf, Yaml, Environment<'static>)> {
     if paths.is_empty() {
         paths = match env::var_os("COMPOSE_FILE") {
             Some(value) => env::split_paths(&value).collect(),
@@ -82,10 +85,10 @@ pub(super) fn load(mut paths: Vec<PathBuf>, env_files: &[PathBuf]) -> Result<(Pa
             Err(source) => return Err(FileError { path, source }.into()),
         }
     }
-    Ok((dir, project))
+    Ok((dir, project, vars))
 }
 
-fn read_file(path: &Path, vars: &Environment) -> Result<Yaml> {
+fn read_file(path: &Path, vars: &Environment<'_>) -> Result<Yaml> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => return Err(error.into()),
@@ -115,7 +118,7 @@ fn read_file(path: &Path, vars: &Environment) -> Result<Yaml> {
     Ok(file)
 }
 
-fn normalize(service: &mut Yaml, vars: &Environment) -> Result<()> {
+fn normalize(service: &mut Yaml, vars: &Environment<'_>) -> Result<()> {
     let service = match service.as_mapping_mut() {
         Some(service) => service,
         None => return Err("expected a service mapping".into()),
@@ -123,6 +126,13 @@ fn normalize(service: &mut Yaml, vars: &Environment) -> Result<()> {
     match normalize_bindings(service, "environment", vars) {
         Ok(()) => (),
         Err(error) => return Err(error),
+    }
+    match service.get_mut("env_file") {
+        Some(value @ (Yaml::String(_) | Yaml::Mapping(_))) => {
+            *value = Yaml::Sequence(vec![std::mem::take(value)]);
+        }
+        Some(Yaml::Sequence(_)) | None => (),
+        Some(_) => return Err("env_file requires a path or list".into()),
     }
     match service.get_mut("depends_on") {
         Some(Yaml::Sequence(keys)) => {
@@ -149,7 +159,7 @@ fn normalize(service: &mut Yaml, vars: &Environment) -> Result<()> {
     Ok(())
 }
 
-fn normalize_bindings(fields: &mut Mapping, key: &str, vars: &Environment) -> Result<()> {
+fn normalize_bindings(fields: &mut Mapping, key: &str, vars: &Environment<'_>) -> Result<()> {
     let value = match fields.get_mut(key) {
         Some(value) => value,
         None => return Ok(()),
@@ -209,6 +219,7 @@ fn merge(base: &mut Yaml, next: Yaml, field: &str) -> Result<()> {
                 }
             }
         }
+        (Yaml::Sequence(old), Yaml::Sequence(new)) if field == "env_file" => old.extend(new),
         (Yaml::Sequence(old), Yaml::Sequence(new))
             if !matches!(field, "command" | "entrypoint" | "test") =>
         {

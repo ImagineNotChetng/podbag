@@ -758,8 +758,8 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
                 f.stdin = true;
             } else {
                 f.paths.push(a.context.clone());
+                f.paths.extend(a.file.clone());
             }
-            f.paths.extend(a.file.clone());
         }
         Cmd::System {
             cmd: args::SystemCmd::RegistryProxy { set },

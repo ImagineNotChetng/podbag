@@ -6,7 +6,7 @@ mod runtime;
 
 use clap::{Parser, Subcommand};
 use podbag::client::{Client, Endpoint, find_docker_cli, podbag_program};
-use project::Project;
+use project::{Project, Selection};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
@@ -28,6 +28,9 @@ struct Options {
     /// Load variables for interpolation (repeatable)
     #[arg(long)]
     env_file: Vec<PathBuf>,
+    /// Enable a profile (repeatable), or * for all profiles
+    #[arg(long)]
+    profile: Vec<String>,
     /// Override the project name
     #[arg(short, long)]
     project_name: Option<String>,
@@ -43,7 +46,9 @@ enum Action {
     Config {
         #[arg(long)]
         services: bool,
-        #[arg(short, long, conflicts_with = "services")]
+        #[arg(long, conflicts_with = "services")]
+        profiles: bool,
+        #[arg(short, long, conflicts_with_all = ["services", "profiles"])]
         quiet: bool,
     },
     /// Build all services or just the ones named
@@ -61,6 +66,7 @@ enum Action {
         /// Rebuild images before starting containers
         #[arg(long)]
         build: bool,
+        services: Vec<String>,
     },
     /// Stop and remove project containers and networks
     Down {
@@ -124,25 +130,55 @@ fn dispatch(args: Vec<OsString>) -> Result<()> {
             Err(error) => Err(error.into()),
         };
     }
-    let project = match Project::load(options.file, &options.env_file, options.project_name) {
+    let targets = match &options.action {
+        Action::Build { services, .. } | Action::Up { services, .. } => services.as_slice(),
+        Action::Run { service, .. }
+        | Action::Exec { service, .. }
+        | Action::Logs {
+            service: Some(service),
+        } => std::slice::from_ref(service),
+        _ => &[],
+    };
+    let selection = Selection {
+        profiles: &options.profile,
+        targets,
+        list_profiles: matches!(options.action, Action::Config { profiles: true, .. }),
+    };
+    let project = match Project::load(
+        options.file,
+        &options.env_file,
+        options.project_name,
+        selection,
+    ) {
         Ok(project) => project,
         Err(error) => return Err(error),
     };
     match &options.action {
-        Action::Config { services, quiet } => {
+        Action::Config {
+            services,
+            profiles,
+            quiet,
+        } => {
             let mut out = io::stdout().lock();
-            if *services {
-                for service in &project.services {
-                    match writeln!(out, "{}", service.key) {
-                        Ok(()) => continue,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            } else if !quiet {
+            let mut line = |name: &String| writeln!(out, "{name}");
+            let result = if *profiles {
+                project.profiles.iter().try_for_each(line)
+            } else if *services {
+                project
+                    .services
+                    .iter()
+                    .try_for_each(|service| line(&service.key))
+            } else if *quiet {
+                return Ok(());
+            } else {
                 match yaml_serde::to_writer(&mut out, &project.source) {
-                    Ok(()) => (),
+                    Ok(()) => Ok(()),
                     Err(error) => return Err(error.into()),
                 }
+            };
+            match result {
+                Ok(()) => (),
+                Err(error) => return Err(error.into()),
             }
             return match out.flush() {
                 Ok(()) => Ok(()),
@@ -159,6 +195,9 @@ fn dispatch(args: Vec<OsString>) -> Result<()> {
             Err(error) => return Err(error),
         },
         _ => (),
+    }
+    if project.services.is_empty() {
+        return Err("no services selected, enable a profile with --profile".into());
     }
     let program = podbag_program();
     let endpoint = match Endpoint::podbag_default(&program) {
