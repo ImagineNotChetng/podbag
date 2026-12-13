@@ -1822,15 +1822,9 @@ mod tests {
                     .arg(&config)
                     .args(args))
             };
-            // On hosted Intel runners, the nested guest's API and worker network can
-            // still be initializing three minutes after Kind creates the nodes.
-            let seconds = if cfg!(target_arch = "x86_64") {
-                360
-            } else {
-                60
-            };
-            wait_for_kind_ready(2, std::time::Duration::from_secs(seconds), kubectl)?;
-            wait_for_cluster_dns(std::time::Duration::from_secs(seconds), kubectl)?;
+            let timeout = std::time::Duration::from_secs(60);
+            wait_for_kind_ready(2, timeout, kubectl)?;
+            wait_for_cluster_dns(timeout, kubectl)?;
             if runtime == Runtime::Podbag {
                 check_podbag_runtime(2, &kubectl)?;
             }

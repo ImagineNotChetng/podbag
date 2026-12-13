@@ -107,12 +107,10 @@ adb shell /data/local/tmp/podbag --version
 
 ## macOS
 
-- On a Mac, podbag runs containers in a small Linux VM.
-- The VM has the Mac's CPU: arm64 on Apple silicon, x86_64 on an Intel Mac.
-- A build has three steps.
+macOS support requires Apple Silicon. Containers run in an arm64 Linux VM.
 
-1. **Build the VM's guest** (a Linux kernel, with podbag in it) on Linux with the Mac's
-   CPU. [lima](https://lima-vm.io) runs that Linux VM on the Mac:
+1. **Build the VM guest** (a Linux kernel and podbag) on arm64 Linux.
+   [lima](https://lima-vm.io) runs that Linux VM on the Mac:
 
    ```sh
    dev/vm.sh up                              # create the podbag-dev VM (once)
@@ -123,9 +121,9 @@ adb shell /data/local/tmp/podbag --version
    - The guest contains the SwarmKit node, a Go program. `dev/vm.sh up` installs the Go
      version that `swarmkit/go.mod` names.
    - `target/vm/arch` names the guest's CPU.
-   - For an Intel Mac on Apple silicon, run `dev/macos/build-guest.sh` on x86_64 Linux.
-     Or download the `podbag-vm-guest-x86_64` artifact from a
-     [CI run](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml).
+   - You can also download the `podbag-vm-guest-aarch64` artifact from a
+     [CI run](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml)
+     and extract it into `target/vm`.
 
 2. **Build the program** with the guest in it:
 
@@ -134,8 +132,6 @@ adb shell /data/local/tmp/podbag --version
    ```
 
    - The build stops if the guest is for another CPU.
-   - For an Intel Mac on Apple silicon, add `--target x86_64-apple-darwin`, and set
-     `PODBAG_GUEST_DIR` to the x86_64 guest's directory.
 
 3. **Sign it.** A program that starts VMs needs the virtualization entitlement:
 
@@ -147,9 +143,9 @@ adb shell /data/local/tmp/podbag --version
 
 - Build the guest first (step 1).
 - `desktop/bundle-macos.sh release --with-cli` builds `podbag.app` with the CLI in it.
-- `dev/macos/release-files.sh` builds the release files for this Mac's CPU in
-  `target/release-files`: `podbag-<arch>-macos`, `podbag-desktop-<arch>-macos.dmg` (installs
-  by drag and drop) and `podbag-desktop-<arch>-macos.zip` (for the app's own updates).
+- `dev/macos/release-files.sh` builds the release files for Apple Silicon in
+  `target/release-files`: `podbag-aarch64-macos`, `podbag-desktop-aarch64-macos.dmg` (installs
+  by drag and drop) and `podbag-desktop-aarch64-macos.zip` (for the app's own updates).
   CI uses the same script.
 - The files are ad-hoc signed and not notarized. `install.sh` downloads with curl, so
   macOS opens what it installs. A copy downloaded in a browser needs Open Anyway once:

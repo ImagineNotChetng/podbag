@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check a disk image from dev/macos/dmg.sh: it holds a validly signed podbag.app, whose
 # podbag has the virtualization entitlement, and a link to /Applications.
-# Usage: dev/macos/check-dmg.sh path/to/podbag-desktop-<arch>-macos.dmg
+# Usage: dev/macos/check-dmg.sh path/to/podbag-desktop-aarch64-macos.dmg
 set -eu
 [ "$#" -eq 1 ] || {
   echo "usage: dev/macos/check-dmg.sh DMG" >&2

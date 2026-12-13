@@ -55,7 +55,7 @@
 Скачайте пакет для вашей системы из [последнего релиза](https://github.com/SteelCrab/podbag/releases/latest).
 
 - **Linux (x86_64, arm64).** Установите `.deb` в Debian или Ubuntu либо `.rpm` в Fedora. Пакет включает движок.
-- **macOS (Apple silicon, Intel).** Откройте `podbag-desktop-aarch64-macos.dmg` (Apple silicon) или `podbag-desktop-x86_64-macos.dmg` (Intel). Перетащите `podbag` в папку «Программы», затем откройте его оттуда. При первом запуске разрешите его один раз: [Первый запуск на macOS](#первый-запуск-на-macos).
+- **macOS (Apple Silicon).** Откройте `podbag-desktop-aarch64-macos.dmg`. Перетащите `podbag` в папку «Программы», затем откройте его оттуда. При первом запуске разрешите его один раз: [Первый запуск на macOS](#первый-запуск-на-macos).
 - **Windows (x86_64, ARM64, экспериментально).** Запустите `.msi` для вашего процессора. Если в релизе нет MSI, скачайте его из успешного [запуска CI](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain). Включите WSL 2, чтобы запускать контейнеры.
 
 Приложение включает CLI. Если в терминале нет `podbag`, приложение предлагает установить команду `podbag`. Команда использует CLI приложения, поэтому обновляется вместе с приложением.
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # the CLI only
 ```
 
-### CLI для Linux (x86_64, arm64) и macOS (Apple silicon, Intel)
+### CLI для Linux (x86_64, arm64) и macOS (Apple Silicon)
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -189,7 +189,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| Где работает | Linux, macOS, Windows¹ | Linux; macOS и Windows с Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
+| Где работает | Linux, macOS (Apple Silicon), Windows¹ | Linux; macOS и Windows с Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
 | Что работает в фоне | ничего после завершения последнего контейнера (Mac: процесс ожидания на 2 MiB) | `dockerd`, `containerd`, shim для каждого контейнера | VM с Linux и Docker Engine | VM Lima с Docker или containerd | демон; в macOS и Windows — небольшая VM |
 | Хранение образов | файлы, каждый хранится один раз | слои | слои | слои | слои, распаковываются при первом использовании |
 | Mac: запуск `docker run`, медиана² | 14,4 ms | 97,4 ms | 90,4 ms | 73,6 ms | 11,8 ms |

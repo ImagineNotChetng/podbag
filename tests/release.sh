@@ -29,12 +29,12 @@ put() { # ARTIFACT FILE
 for arch in x86_64 aarch64; do
   put "podbag-$arch-linux" podbag
   put "podbag-$arch-linux-glibc" podbag
-  put "podbag-$arch-macos" "podbag-$arch-macos"
-  put "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.zip"
-  put "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.dmg"
   put "podbag-$arch-windows" podbag.exe
-  put "podbag-vm-guest-$arch" Image
 done
+put podbag-aarch64-macos podbag-aarch64-macos
+put podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.zip
+put podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.dmg
+put podbag-vm-guest-aarch64 Image
 put podbag-desktop-x86_64-windows "Podbag Desktop_9.8.7_x64_en-US.msi"
 put podbag-desktop-aarch64-windows "Podbag Desktop_9.8.7_arm64_en-US.msi"
 put podbag-desktop-x86_64-windows-screenshot podbag-desktop-x86_64.png
@@ -59,18 +59,16 @@ podbag-desktop-9.8.7-1.x86_64.rpm
 podbag-desktop-aarch64-macos.dmg
 podbag-desktop-aarch64-macos.zip
 podbag-desktop-aarch64-windows.msi
-podbag-desktop-x86_64-macos.dmg
-podbag-desktop-x86_64-macos.zip
 podbag-desktop-x86_64-windows.msi
 podbag-desktop_9.8.7-1_amd64.deb
 podbag-desktop_9.8.7-1_arm64.deb
 podbag-x86_64-linux
 podbag-x86_64-linux-glibc
 podbag-x86_64-linux-musl
-podbag-x86_64-macos
 podbag-x86_64-windows.exe
 EOF
 diff "$work/want" "$work/names"
+echo "PASS  Publish only Apple Silicon CLI, DMG and ZIP files for macOS"
 grep -Fx 'podbag-desktop-aarch64-windows/Podbag Desktop_9.8.7_arm64_en-US.msi' \
   "$work/out/podbag-desktop-aarch64-windows.msi" > /dev/null
 for arch in x86_64 aarch64; do
@@ -79,7 +77,7 @@ for arch in x86_64 aarch64; do
 done
 echo 'PASS  Publish both Linux C libraries and retain the existing musl filenames'
 
-[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 21 ]
+[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 18 ]
 if command -v sha256sum > /dev/null 2>&1; then
   (cd "$work/out" && sha256sum -c --quiet SHA256SUMS)
 else

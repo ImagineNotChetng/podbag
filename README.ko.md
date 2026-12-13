@@ -55,7 +55,7 @@ Linux와 macOS에서 컨테이너, 이미지, 볼륨, 네트워크를 관리합�
 [최신 릴리스](https://github.com/SteelCrab/podbag/releases/latest)에서 시스템에 맞는 패키지를 받습니다.
 
 - **Linux(x86_64, arm64).** Debian과 Ubuntu에서는 `.deb`를 설치합니다. Fedora에서는 `.rpm`을 설치합니다. 패키지에 엔진이 포함됩니다.
-- **macOS(Apple silicon, Intel).** `podbag-desktop-aarch64-macos.dmg`(Apple silicon) 또는 `podbag-desktop-x86_64-macos.dmg`(Intel)를 엽니다. `podbag`을 응용 프로그램 폴더로 끌어다 놓은 다음 응용 프로그램 폴더에서 엽니다. 처음 열 때는 한 번 허용해야 합니다: [macOS에서 처음 열기](#macos에서-처음-열기).
+- **macOS(Apple Silicon).** `podbag-desktop-aarch64-macos.dmg` 파일을 엽니다. `podbag`을 응용 프로그램 폴더로 끌어다 놓은 다음 응용 프로그램 폴더에서 엽니다. 처음 열 때는 한 번 허용해야 합니다: [macOS에서 처음 열기](#macos에서-처음-열기).
 - **Windows(x86_64, ARM64, 실험 단계).** CPU에 맞는 `.msi`를 실행합니다. 릴리스에 MSI가 없으면 성공한 [CI 실행](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain)에서 받습니다. 컨테이너를 실행하려면 WSL 2를 활성화합니다.
 
 앱에는 CLI가 포함됩니다. 터미널에 `podbag`이 없으면 앱이 `podbag` 명령 설치를 제안합니다. 이 명령은 앱의 CLI를 사용하므로 앱과 함께 업데이트됩니다.
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # CLI만
 ```
 
-### Linux(x86_64, arm64)와 macOS(Apple silicon, Intel)용 CLI
+### Linux(x86_64, arm64)와 macOS(Apple Silicon)용 CLI
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -199,7 +199,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| 실행 환경 | Linux, macOS, Windows¹ | Linux; macOS·Windows는 Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
+| 실행 환경 | Linux, macOS (Apple Silicon), Windows¹ | Linux; macOS·Windows는 Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
 | 백그라운드 실행 | 마지막 컨테이너가 끝나면 없음 (Mac: 2 MiB 대기 프로세스) | `dockerd`, `containerd`, 컨테이너마다 shim | Docker Engine이 든 Linux VM | Docker나 containerd가 든 Lima VM | 데몬; macOS·Windows에서는 작은 VM |
 | 이미지 저장 | 파일, 각각 한 번 | 레이어 | 레이어 | 레이어 | 레이어, 처음 쓸 때 풂 |
 | Mac: `docker run` 시작, 중앙값² | 14.4 ms | 97.4 ms | 90.4 ms | 73.6 ms | 11.8 ms |

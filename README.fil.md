@@ -55,7 +55,7 @@ Sa Linux at macOS, puwede mong pamahalaan ang mga container, image, volume at ne
 I-download ang package para sa iyong system mula sa [pinakabagong release](https://github.com/SteelCrab/podbag/releases/latest).
 
 - **Linux (x86_64, arm64).** I-install ang `.deb` sa Debian o Ubuntu, o ang `.rpm` sa Fedora. Kasama sa package ang engine.
-- **macOS (Apple silicon, Intel).** Buksan ang `podbag-desktop-aarch64-macos.dmg` (Apple silicon) o `podbag-desktop-x86_64-macos.dmg` (Intel). I-drag ang `podbag` sa Applications folder, at buksan ito mula roon. Sa unang pagbukas, kailangan mo itong payagan nang isang beses: [Unang pagbukas sa macOS](#unang-pagbukas-sa-macos).
+- **macOS (Apple Silicon).** Buksan ang `podbag-desktop-aarch64-macos.dmg`. I-drag ang `podbag` sa Applications folder, at buksan ito mula roon. Sa unang pagbukas, kailangan mo itong payagan nang isang beses: [Unang pagbukas sa macOS](#unang-pagbukas-sa-macos).
 - **Windows (x86_64, ARM64, eksperimental).** Patakbuhin ang `.msi` para sa iyong CPU. Kung walang MSI sa release, i-download ito mula sa matagumpay na [CI run](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain). I-enable ang WSL 2 para makapagpatakbo ng mga container.
 
 Kasama sa app ang CLI. Kapag walang `podbag` sa terminal, iaalok ng app na i-install ang `podbag` command. Ginagamit ng command ang CLI ng app, kaya naa-update ito kasabay ng app.
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # CLI lang
 ```
 
-### CLI sa Linux (x86_64, arm64) at macOS (Apple silicon, Intel)
+### CLI sa Linux (x86_64, arm64) at macOS (Apple Silicon)
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -188,7 +188,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| Tumatakbo sa | Linux, macOS, Windows¹ | Linux; macOS at Windows gamit ang Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
+| Tumatakbo sa | Linux, macOS (Apple Silicon), Windows¹ | Linux; macOS at Windows gamit ang Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
 | Tumatakbo sa background | wala kapag natapos ang huling container (Mac: isang 2 MiB na standby) | `dockerd`, `containerd`, isang shim bawat container | isang Linux VM na may Docker Engine | isang Lima VM na may Docker o containerd | isang daemon; sa macOS at Windows, isang maliit na VM |
 | Imbakan ng image | mga file, bawat isa ay isang beses | mga layer | mga layer | mga layer | mga layer, ina-unpack sa unang gamit |
 | Mac: simula ng `docker run`, median² | 14.4 ms | 97.4 ms | 90.4 ms | 73.6 ms | 11.8 ms |

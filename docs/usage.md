@@ -2172,9 +2172,6 @@ open target/release/podbag.app
   desktop/bundle-macos.sh release --with-cli
   ```
 
-- For an Intel Mac, set `CARGO_BUILD_TARGET=x86_64-apple-darwin` and `PODBAG_GUEST_DIR`
-  to an x86_64 guest ([Building on macOS](build.md#macos)).
-
 - Run bare, the executable's menu says About, Hide and Quit podbag, but macOS shows
   `podbag-desktop` as the menu bar's title and in the Dock. Only a bundle changes that.
 - Linux: `desktop/podbag.desktop` is a desktop entry named podbag. Copy it to
@@ -2740,10 +2737,8 @@ spec:
 
 ### The VM
 
-- On a Mac (Apple silicon or Intel), podbag runs containers in a small Linux VM of its own
-  (Virtualization.framework, Linux 6.18).
-- The VM has the Mac's CPU. Images are pulled for it: `linux/arm64` on Apple silicon,
-  `linux/amd64` on an Intel Mac.
+- podbag supports macOS on Apple Silicon only. It runs containers in an arm64
+  Linux VM using Virtualization.framework and pulls `linux/arm64` images.
 - The first command starts the VM in about half a second.
 - The VM powers off 60 seconds after the last container. `podbag vm set --idle` changes
   this.
@@ -2957,8 +2952,7 @@ docker buildx build --load -t app .
 ### Build it yourself
 
 - Release files carry the VM already. To build one: [build.md](build.md#macos).
-- Images must be for the VM's CPU: `linux/arm64` on Apple silicon, `linux/amd64` on an
-  Intel Mac. The VM has no Rosetta.
+- Use `linux/arm64` images. The VM does not provide Rosetta.
 
 ## Windows (experimental)
 

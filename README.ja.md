@@ -55,7 +55,7 @@ Linux と macOS でコンテナ、イメージ、ボリューム、ネットワ�
 [最新リリース](https://github.com/SteelCrab/podbag/releases/latest)から環境に合ったパッケージをダウンロードします。
 
 - **Linux（x86_64、arm64）。** Debian と Ubuntu では `.deb`、Fedora では `.rpm` をインストールします。エンジンも同梱されています。
-- **macOS（Apple silicon、Intel）。** `podbag-desktop-aarch64-macos.dmg`（Apple silicon）または `podbag-desktop-x86_64-macos.dmg`（Intel）を開きます。`podbag` をアプリケーションフォルダーにドラッグし、そこから開きます。初回は一度だけ許可が必要です：[macOS で初めて開くとき](#macos-で初めて開くとき)。
+- **macOS（Apple Silicon）。** `podbag-desktop-aarch64-macos.dmg` を開きます。`podbag` をアプリケーションフォルダーにドラッグし、そこから開きます。初回は一度だけ許可が必要です：[macOS で初めて開くとき](#macos-で初めて開くとき)。
 - **Windows（x86_64、ARM64、実験的サポート）。** CPU に合った `.msi` を実行します。リリースに MSI がない場合は、成功した [CI の実行結果](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain)からダウンロードします。コンテナを実行するには WSL 2 を有効にします。
 
 アプリには CLI が含まれています。ターミナルに `podbag` がない場合、アプリが `podbag` コマンドのインストールを提案します。このコマンドはアプリの CLI を使うため、アプリと一緒にアップデートされます。
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # CLI のみ
 ```
 
-### Linux（x86_64、arm64）と macOS（Apple silicon、Intel）向け CLI
+### Linux（x86_64、arm64）と macOS（Apple Silicon）向け CLI
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -188,7 +188,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| 動く環境 | Linux、macOS、Windows¹ | Linux。macOS と Windows は Docker Desktop | macOS | macOS、Linux | Linux、macOS、Windows |
+| 動く環境 | Linux、macOS（Apple Silicon）、Windows¹ | Linux。macOS と Windows は Docker Desktop | macOS | macOS、Linux | Linux、macOS、Windows |
 | バックグラウンドで動くもの | 最後のコンテナが終われば何もなし（Mac: 2 MiB の待機プロセス） | `dockerd`、`containerd`、コンテナごとの shim | Docker Engine 入りの Linux VM | Docker か containerd 入りの Lima VM | デーモン。macOS と Windows では小さな VM |
 | イメージの保存 | ファイル（各1回） | レイヤー | レイヤー | レイヤー | レイヤー（初回使用時に展開） |
 | Mac: `docker run` の起動、中央値² | 14.4 ms | 97.4 ms | 90.4 ms | 73.6 ms | 11.8 ms |

@@ -37,12 +37,12 @@ for arch in x86_64 aarch64; do
   # Older installers and updaters use this filename for the static build.
   cp "$out/podbag-$arch-linux-musl" "$out/podbag-$arch-linux"
   take "podbag-$arch-linux-glibc" podbag "podbag-$arch-linux-glibc"
-  take "podbag-$arch-macos" "podbag-$arch-macos"
-  take "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.zip"
-  take "podbag-desktop-$arch-macos" "podbag-desktop-$arch-macos.dmg"
   take "podbag-$arch-windows" podbag.exe "podbag-$arch-windows.exe"
   take "podbag-desktop-$arch-windows" '*.msi' "podbag-desktop-$arch-windows.msi"
 done
+take podbag-aarch64-macos podbag-aarch64-macos
+take podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.zip
+take podbag-desktop-aarch64-macos podbag-desktop-aarch64-macos.dmg
 take podbag-aarch64-android podbag podbag-aarch64-android
 take podbag-desktop-amd64 "podbag-desktop_$v-*_amd64.deb"
 take podbag-desktop-amd64 "podbag-desktop-$v-*.x86_64.rpm"

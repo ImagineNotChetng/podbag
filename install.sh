@@ -1,6 +1,5 @@
 #!/bin/sh
-# Install podbag from its GitHub releases (Linux x86_64 and arm64, macOS on Apple silicon
-# and Intel):
+# Install podbag from its GitHub releases (Linux x86_64 and arm64, macOS on Apple Silicon):
 #
 #   curl -fsSL https://podbag.dev/install.sh | sh
 #
@@ -45,8 +44,9 @@ case $os in
     file=podbag-$arch-linux
     ;;
   Darwin)
-    # A shell that Rosetta runs says x86_64 on Apple silicon; the VM needs the Mac's CPU.
+    # A shell that Rosetta runs says x86_64 on Apple Silicon; the VM needs the Mac's CPU.
     [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || arch=aarch64
+    [ "$arch" = aarch64 ] || fail "podbag requires Apple Silicon on macOS"
     if [ "$desktop" = 1 ]; then
       file=podbag-desktop-$arch-macos.zip
     else

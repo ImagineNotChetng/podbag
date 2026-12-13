@@ -325,7 +325,7 @@ mod tests {
         gateway: Ipv4Addr::new(192, 168, 64, 1),
     };
 
-    /// The hosted macOS 26 Intel runner of issue 224: itself a VM on 192.168.64.0/24.
+    /// The macOS 26 host in issue 224: itself a VM on 192.168.64.0/24.
     fn nested<'a>(routes: &'a [([u8; 4], u8, [u8; 4])]) -> Mac<'a> {
         mac(
             vec![interface("en0", [192, 168, 64, 4], 24)],

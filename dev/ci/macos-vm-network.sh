@@ -1,7 +1,6 @@
 #!/bin/bash
-# A Mac that has the subnet macOS shares with its VMs (192.168.64.0/24) itself, like the
-# hosted macOS 26 Intel runner, which is a VM on that subnet: podbag must move its VM to a
-# free subnet, and must name the conflict when it is told to keep the shared network.
+# When the Mac already uses the shared VM subnet, podbag must move its VM to a
+# free subnet and report a conflict if forced to keep the shared network.
 # Where podbag has nothing to move, only the pull is checked.
 # Usage: dev/ci/macos-vm-network.sh path/to/podbag
 set -euo pipefail

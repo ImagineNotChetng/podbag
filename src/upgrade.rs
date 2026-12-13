@@ -146,7 +146,7 @@ pub fn asset_name(os: &str, arch: &str) -> Option<String> {
     match (os, arch) {
         ("android", "aarch64") => Some("podbag-aarch64-android".into()),
         ("linux", "x86_64" | "aarch64") => Some(format!("podbag-{arch}-linux")),
-        ("macos", "x86_64" | "aarch64") => Some(format!("podbag-{arch}-macos")),
+        ("macos", "aarch64") => Some("podbag-aarch64-macos".into()),
         ("windows", "x86_64" | "aarch64") => Some(format!("podbag-{arch}-windows.exe")),
         _ => None,
     }
@@ -154,8 +154,6 @@ pub fn asset_name(os: &str, arch: &str) -> Option<String> {
 
 /// The host CPU, including when an x86_64 CLI is running under emulation on Arm.
 pub fn this_cpu() -> &'static str {
-    #[cfg(target_os = "macos")]
-    return crate::macos::cpu::mac();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{
@@ -172,7 +170,6 @@ pub fn this_cpu() -> &'static str {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
     std::env::consts::ARCH
 }
 
@@ -1012,10 +1009,7 @@ mod tests {
             asset_name("windows", "aarch64").unwrap(),
             "podbag-aarch64-windows.exe"
         );
-        assert_eq!(
-            asset_name("macos", "x86_64").unwrap(),
-            "podbag-x86_64-macos"
-        );
+        assert_eq!(asset_name("macos", "x86_64"), None);
         assert_eq!(asset_name("freebsd", "x86_64"), None);
         assert!(this_asset().is_some());
     }

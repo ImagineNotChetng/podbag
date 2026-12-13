@@ -32,7 +32,7 @@ checksum() {
 
 write_manifest() {
   digest=$(checksum)
-  for asset in podbag-aarch64-linux podbag-x86_64-linux podbag-aarch64-macos podbag-x86_64-macos; do
+  for asset in podbag-aarch64-linux podbag-x86_64-linux podbag-aarch64-macos; do
     printf '%s  %s\n' "$digest" "$asset"
   done > "$fixture/SHA256SUMS"
 }
@@ -112,17 +112,21 @@ expect_file() {
   fi
 }
 
-fake_cpu=riscv64 download_marker="$work/unsupported-download" \
-  expect_failure 'there is no podbag build for this CPU (riscv64)'
+(fake_cpu=riscv64 download_marker="$work/unsupported-download" \
+  expect_failure 'there is no podbag build for this CPU (riscv64)')
 [ ! -e "$work/unsupported-download" ]
 echo 'PASS  Reject an unsupported CPU before downloading'
 
 expect_file arm64 0 podbag-aarch64-macos
-echo 'PASS  Install the Apple silicon build on Apple silicon'
-expect_file x86_64 '' podbag-x86_64-macos
-echo 'PASS  Install the Intel build on an Intel Mac'
+echo 'PASS  Install the Apple Silicon build on Apple Silicon'
+for desktop_mode in 0 1; do
+  (fake_cpu=x86_64 fake_translated='' PODBAG_DESKTOP=$desktop_mode download_marker="$work/unsupported-download" \
+    expect_failure 'podbag requires Apple Silicon on macOS')
+  [ ! -e "$work/unsupported-download" ]
+done
+echo 'PASS  Reject Intel Mac CLI and Desktop installs before downloading'
 expect_file x86_64 1 podbag-aarch64-macos
-echo 'PASS  Install the Apple silicon build from a shell that Rosetta runs'
+echo 'PASS  Install the Apple Silicon build from a shell that Rosetta runs'
 
 # Podbag Desktop on a Mac: the app from the release's .zip, into the Applications folder.
 # A fake ditto unpacks the fixture's podbag.app: the test also runs on Linux.
@@ -140,13 +144,11 @@ make_app() { # VERSION-LINE
   printf '%s\n' '#!/bin/sh' "$1" > "$fixture/app/podbag.app/Contents/MacOS/podbag"
   chmod +x "$fixture/app/podbag.app/Contents/MacOS/podbag"
   echo "$1" > "$fixture/desktop.zip"
-  for arch in aarch64 x86_64; do
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum "$fixture/desktop.zip"
-    else
-      shasum -a 256 "$fixture/desktop.zip"
-    fi | awk -v f="podbag-desktop-$arch-macos.zip" '{ print $1 "  " f }'
-  done > "$fixture/SHA256SUMS"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$fixture/desktop.zip"
+  else
+    shasum -a 256 "$fixture/desktop.zip"
+  fi | awk '{ print $1 "  podbag-desktop-aarch64-macos.zip" }' > "$fixture/SHA256SUMS"
 }
 desktop() { fake_cpu=arm64 PODBAG_DESKTOP=1 sh "$installer" > "$work/log" 2>&1; }
 

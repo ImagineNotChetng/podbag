@@ -459,18 +459,8 @@ jobs:
           if-no-files-found: warn
 
   macos:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            runner: macos-15
-            tmux_sha256: 548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9
-          - arch: x86_64
-            runner: macos-15-intel
-            tmux_sha256: d672f75b75151c27554ba0bd2ed18077db3d4117546381ec38ae5e669b2a2aba
+    name: macOS aarch64
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - name: Test the release installer
@@ -481,7 +471,7 @@ jobs:
         timeout-minutes: 5
         working-directory: ${{ runner.temp }}
         env:
-          TMUX_SHA256: ${{ matrix.tmux_sha256 }}
+          TMUX_SHA256: 548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9
         run: |
           archive="tmux-3.8a-macos-$(uname -m).tar.gz"
           curl --fail --silent --show-error --location --retry 3 \
@@ -502,21 +492,14 @@ jobs:
             python3 tests/e2e/tui_dashboard.py target/debug/podbag --smoke
           fi
 
-  # The Macs' VM guests: a kernel and the static podbag, built on Linux of the same CPU.
   macos-guest:
-    name: macOS VM guest ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-26.04 }
-          - { arch: aarch64, runner: ubuntu-26.04-arm }
+    name: macOS VM guest aarch64
+    runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.arch }}-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl
       - run: sudo apt-get update
       - uses: actions/setup-go@v7
         with:
@@ -530,7 +513,7 @@ jobs:
         run: dev/macos/build-guest.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: podbag-vm-guest-${{ matrix.arch }}
+          name: podbag-vm-guest-aarch64
           path: |
             target/vm/Image
             target/vm/Image.zst
@@ -539,177 +522,8 @@ jobs:
             target/vm/arch
           if-no-files-found: error
 
-  # podbag on an Intel Mac: containers in a real Virtualization.framework VM, and the
-  # release files (the CLI with its guest, and the desktop app).
-  macos-intel:
-    name: ${{ matrix.name }}
-    # Keep the serial VM cases on separate hosts. The Intel runner has lost its
-    # connection during the combined suite, before it could upload its logs.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS Intel VM
-            packages: true
-            tests: >-
-              commands_run_in_the_vm
-              only_paths_under_users_reach_the_vm
-              a_bare_env_name_takes_the_macs_value
-              a_stopped_host_keeps_what_was_written
-          - name: macOS Intel VM (idle and connections)
-            packages: false
-            tests: >-
-              two_commands_share_one_vm_and_it_stops_when_idle
-              the_sockets_stay_while_the_vm_is_off
-              standby_uses_little_memory
-              an_app_that_watches_the_events_lets_the_vm_sleep
-              a_quiet_build_keeps_the_vm
-              a_long_pull_keeps_the_vm
-              vm_stop_ends_the_standby
-          - name: macOS Intel VM (storage and settings)
-            packages: false
-            tests: >-
-              synchronized_share_moves_edits_across_the_vm_restart
-              configured_mac_folder_reaches_cli_and_docker_after_restart
-              desktop_settings_round_trip_through_the_guest
-              storage_grows_the_filesystem_and_relocates_the_saved_disk
-    needs: macos-guest
-    runs-on: macos-15-intel
-    timeout-minutes: 80
-    env:
-      PODBAG_MAC_HOME: ${{ github.workspace }}/target/mac-home
-      # The runner is a 4-CPU VM itself: VMs with all its CPUs starve it.
-      PODBAG_VM_CPUS: 2
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v8
-        with:
-          name: podbag-vm-guest-x86_64
-          path: target/vm
-      - name: Build podbag with its guest
-        run: &build-macos-intel-cli |
-          cargo build --release --features embed-guest
-          dev/macos/sign.sh target/release/podbag
-          file target/release/podbag | grep -F x86_64
-          codesign --verify --strict target/release/podbag
-      - name: Run a container in the VM
-        run: |
-          source dev/ci/pull-image.sh
-          image=$(pull_test_image alpine:3.22 target/release/podbag)
-          cpu=$(target/release/podbag run --rm "$image" uname -m)
-          echo "The container runs on $cpu"
-          test "$cpu" = x86_64
-          # The VM tests use both names from the cloned seed disk.
-          for ref in docker.io/library/alpine:3.22 mirror.gcr.io/library/alpine:3.22; do
-            if [[ $ref != "$image" ]]; then target/release/podbag tag "$image" "$ref"; fi
-          done
-          target/release/podbag vm stop
-      - name: Verify native Swarm scaling and overlay networking in the macOS guest
-        if: matrix.packages
-        timeout-minutes: 10
-        env:
-          PODBAG_TEST_NGINX_IMAGE: nginx:alpine
-        run: bash dev/ci/macos-swarm.sh target/release/podbag
-      - name: Build the VM tests
-        run: cargo test --jobs 2 --test macos_vm --no-run
-      - name: VM tests
-        timeout-minutes: 25
-        env:
-          PODBAG_TEST_MACOS_VM: 1
-          PODBAG_TEST_BIN: ${{ github.workspace }}/target/release/podbag
-          PODBAG_TEST_SEED_DISK: ${{ env.PODBAG_MAC_HOME }}/disk.img
-          VM_TESTS: ${{ matrix.tests }}
-        run: |
-          read -r -a tests <<< "$VM_TESTS"
-          cargo test --locked --test macos_vm -- --test-threads=1 --exact "${tests[@]}"
-      - name: VM logs
-        if: failure()
-        run: |
-          for f in "$PODBAG_MAC_HOME/console.log" "$PODBAG_MAC_HOME/run/host.log"; do
-            echo "== $f"; cat "$f" || true
-          done
-      - name: Package the desktop app
-        if: matrix.packages
-        run: |
-          dev/macos/release-files.sh
-          dev/macos/check-dmg.sh target/release-files/podbag-desktop-x86_64-macos.dmg
-      - uses: actions/upload-artifact@v7
-        if: matrix.packages
-        with:
-          name: podbag-x86_64-macos
-          path: target/release-files/podbag-x86_64-macos
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: matrix.packages
-        with:
-          name: podbag-desktop-x86_64-macos
-          path: |
-            target/release-files/podbag-desktop-x86_64-macos.zip
-            target/release-files/podbag-desktop-x86_64-macos.dmg
-          if-no-files-found: error
-
-  # A Mac that has the subnet macOS shares with its VMs: this runner is a VM on
-  # 192.168.64.0/24 itself, and macOS 26 leaves the shared network there too.
-  macos-26-intel-network:
-    name: macOS 26 Intel VM network
-    needs: macos-intel
-    runs-on: macos-26-intel
-    timeout-minutes: 15
-    env:
-      PODBAG_MAC_HOME: ${{ github.workspace }}/target/mac-home
-      PODBAG_VM_CPUS: 2
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: podbag-x86_64-macos
-          path: target/release-files
-      - name: Reach a registry from a VM whose default network the Mac has
-        run: |
-          chmod +x target/release-files/podbag-x86_64-macos
-          codesign --verify --strict target/release-files/podbag-x86_64-macos
-          dev/ci/macos-vm-network.sh target/release-files/podbag-x86_64-macos
-      - name: VM logs
-        if: failure()
-        run: |
-          for f in "$PODBAG_MAC_HOME/console.log" "$PODBAG_MAC_HOME/run/host.log"; do
-            echo "== $f"; cat "$f" || true
-          done
-
-  # Run Kind on a fresh Intel runner so generic VM tests cannot block the lifecycle.
-  macos-intel-kubernetes:
-    name: macOS Intel Kubernetes VM (${{ matrix.runtime }})
-    # Full Kind create/reset cycles on Intel frequently time out. Run them on demand
-    # and on release tags. Routine CI covers the Intel VM and the Linux Kind lifecycle.
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-    needs: macos-guest
-    runs-on: macos-15-intel
-    timeout-minutes: 60
-    # The local cluster with each pod runtime of its nodes.
-    strategy: { fail-fast: false, matrix: { runtime: [containerd, podbag] } }
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v8
-        with:
-          name: podbag-vm-guest-x86_64
-          path: target/vm
-      - name: Build podbag with its guest
-        run: *build-macos-intel-cli
-      - name: Prepare the Kubernetes tools and build the lifecycle test
-        run: dev/ci/prepare-macos-local-kubernetes.sh "$RUNNER_TEMP/podbag-kind-test"
-      - name: Run the Desktop Kubernetes lifecycle in a private VM
-        timeout-minutes: 35
-        env:
-          PODBAG_VM_CPUS: 3
-          PODBAG_TEST_KIND_RUNTIME: ${{ matrix.runtime }}
-        run: dev/ci/macos-local-kubernetes.sh target/release/podbag "$RUNNER_TEMP/podbag-kind-test"
-
-  # The Apple silicon release files: the CLI with its guest, and the desktop app. GitHub's
-  # Apple silicon runners cannot start VMs, so the VM tests run on Intel only.
   macos-arm:
-    name: macOS Apple silicon release files
+    name: macOS Apple Silicon release files
     needs: macos-guest
     runs-on: macos-15
     steps:

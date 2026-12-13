@@ -10,12 +10,6 @@ tools=$1
 mkdir -p "$tools/bin" "$tools/app"
 
 case "$(uname -sm)" in
-  "Darwin x86_64")
-    arch=amd64
-    docker_arch=x86_64
-    kubectl_sha=71a3aa7c2ee2c974d9fbb462cba0c5c04a4df2e8d85eee94714fd819ea3c4e63
-    docker_sha=f7d8f835391cd0a8c676d9a8d2547f909da6a2d029595943b0ce8d5f169abe47
-    ;;
   "Darwin arm64")
     arch=arm64
     docker_arch=aarch64
@@ -23,7 +17,7 @@ case "$(uname -sm)" in
     docker_sha=79145e169bca0b9571d02de8e1cd311a36e0e8fdb4599b6661a87b1bb3afbe13
     ;;
   *)
-    echo "The local Kubernetes VM test requires macOS." >&2
+    echo "The local Kubernetes VM test requires macOS on Apple Silicon." >&2
     exit 2
     ;;
 esac

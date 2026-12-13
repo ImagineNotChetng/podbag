@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- macOS now requires Apple Silicon. The CLI and Desktop for Intel Macs remain
+  available in [v0.6.0](https://github.com/SteelCrab/podbag/releases/tag/v0.6.0).
+
 ## v0.6.0 (2026-12-09)
 
 - Create sandboxes from a local Git branch or commit in the CLI, Desktop and TUI.

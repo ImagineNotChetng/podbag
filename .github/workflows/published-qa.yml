@@ -6,12 +6,6 @@ on:
         description: Published Podbag release tag
         required: true
         default: v0.4.1
-      intel_runner:
-        description: macOS image for Intel guest checks
-        required: true
-        type: choice
-        default: macos-15-intel
-        options: [macos-15-intel, macos-26-intel]
   pull_request:
     paths: ['.github/workflows/published-qa.yml', 'dev/qa/**']
 permissions:
@@ -69,21 +63,12 @@ jobs:
           name: ${{ env.QA_TAG }}-linux-${{ matrix.service }}
           path: evidence/
   packaged:
-    name: ${{ matrix.arch }} packaged GUI TUI CLI
-    runs-on: ${{ matrix.runner }}
+    name: Apple Silicon packaged GUI TUI CLI
+    runs-on: macos-26
     timeout-minutes: 42
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {arch: aarch64, runner: macos-26, vm: '0'}
-          - arch: x86_64
-            runner: ${{ inputs.intel_runner || 'macos-15-intel' }}
-            vm: '1'
     env:
       QA_ARTIFACTS: ${{ github.workspace }}/macos-qa-evidence
-      QA_ARCH: ${{ matrix.arch }}
-      QA_VM: ${{ matrix.vm }}
+      QA_ARCH: aarch64
       PODBAG_MAC_HOME: ${{ github.workspace }}/macos-qa-machine
       PODBAG_UI_DIR: ${{ github.workspace }}/macos-qa-ui
       DOCKER_CONFIG: ${{ github.workspace }}/macos-qa-docker
@@ -109,7 +94,6 @@ jobs:
         run: |
           supported=$(swift -e 'import Virtualization; print(VZVirtualMachine.isSupported ? 1 : 0)')
           echo "VZVirtualMachine.isSupported=$supported" | tee "$QA_ARTIFACTS/virtualization.txt"
-          if [ "$supported" = 0 ] && [ "$QA_ARCH" = x86_64 ]; then exit 1; fi
           echo "QA_VM=$supported" >> "$GITHUB_ENV"
       - name: Stage the release binaries
         id: stage
@@ -137,7 +121,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: macos-qa-${{ matrix.arch }}
+          name: macos-qa-aarch64
           path: macos-qa-evidence
           if-no-files-found: warn
           retention-days: 14

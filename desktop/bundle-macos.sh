@@ -2,7 +2,6 @@
 # Build podbag.app. Use --with-cli to include the CLI and its Linux VM guest.
 #   desktop/bundle-macos.sh [debug|release] [--with-cli]
 # For --with-cli, build the guest first with dev/vm.sh run dev/macos/build-guest.sh.
-# For another CPU, set CARGO_BUILD_TARGET (x86_64-apple-darwin for Intel Macs).
 # Open it with: open target/release/podbag.app
 set -eu
 cd "$(dirname "$0")/.."
@@ -22,6 +21,10 @@ case $profile in
   debug) set -- ;;
   *) usage ;;
 esac
+case ${CARGO_BUILD_TARGET:-$(uname -m)} in
+  arm64|aarch64-apple-darwin) ;;
+  *) echo "Podbag Desktop requires Apple Silicon on macOS" >&2; exit 1 ;;
+esac
 if [ "$with_cli" = --with-cli ]; then
   cargo build "$@" --bin podbag --features embed-guest
 fi
@@ -35,12 +38,7 @@ bundle=$stage/podbag.app
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$target/podbag-desktop" "$bundle/Contents/MacOS/podbag-desktop"
 cp desktop/icons/icon.icns "$bundle/Contents/Resources/icon.icns"
-case ${CARGO_BUILD_TARGET:-$(uname -m)} in
-  arm64|aarch64-apple-darwin) kind_arch=arm64 ;;
-  x86_64|x86_64-apple-darwin) kind_arch=amd64 ;;
-  *) echo "No Kind binary for the requested macOS architecture" >&2; exit 1 ;;
-esac
-sh desktop/kind/fetch.sh darwin "$kind_arch" "$bundle/Contents/MacOS/podbag-kind"
+sh desktop/kind/fetch.sh darwin arm64 "$bundle/Contents/MacOS/podbag-kind"
 cp desktop/kind/LICENSE "$bundle/Contents/Resources/kind-LICENSE"
 codesign --force --sign - "$bundle/Contents/MacOS/podbag-kind"
 cat > "$bundle/Contents/Info.plist" <<PLIST

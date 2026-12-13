@@ -55,7 +55,7 @@ Gestiona contenedores, imágenes, volúmenes y redes en Linux y macOS. La compat
 Descarga el paquete para tu sistema desde la [última versión](https://github.com/SteelCrab/podbag/releases/latest).
 
 - **Linux (x86_64, arm64).** Instala el `.deb` en Debian o Ubuntu, o el `.rpm` en Fedora. El paquete incluye el motor.
-- **macOS (Apple silicon, Intel).** Abre `podbag-desktop-aarch64-macos.dmg` (Apple silicon) o `podbag-desktop-x86_64-macos.dmg` (Intel). Arrastra `podbag` a la carpeta Aplicaciones y ábrela desde allí. La primera vez, debes permitirla una vez: [Abrirla por primera vez en macOS](#abrirla-por-primera-vez-en-macos).
+- **macOS (Apple Silicon).** Abre `podbag-desktop-aarch64-macos.dmg`. Arrastra `podbag` a la carpeta Aplicaciones y ábrela desde allí. La primera vez, debes permitirla una vez: [Abrirla por primera vez en macOS](#abrirla-por-primera-vez-en-macos).
 - **Windows (x86_64, ARM64, experimental).** Ejecuta el `.msi` para tu CPU. Si la versión no incluye un MSI, descárgalo desde una [ejecución de CI correcta](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain). Activa WSL 2 para ejecutar contenedores.
 
 La app incluye la CLI. Si la terminal no tiene `podbag`, la app ofrece instalar el comando `podbag`. El comando usa la CLI de la app, así que se actualiza con la app.
@@ -74,7 +74,7 @@ curl -fsSL https://podbag.dev/install.sh | PODBAG_DESKTOP=1 sh   # Podbag Deskto
 curl -fsSL https://podbag.dev/install.sh | sh                    # solo la CLI
 ```
 
-### CLI en Linux (x86_64, arm64) y macOS (Apple silicon, Intel)
+### CLI en Linux (x86_64, arm64) y macOS (Apple Silicon)
 
 ```sh
 curl -fsSL https://podbag.dev/install.sh | sh
@@ -188,7 +188,7 @@ podbag migrate --from docker --to podbag image alpine:latest
 
 | | podbag | Docker | OrbStack | Colima | Kiri |
 |---|---|---|---|---|---|
-| Funciona en | Linux, macOS, Windows¹ | Linux; macOS y Windows con Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
+| Funciona en | Linux, macOS (Apple Silicon), Windows¹ | Linux; macOS y Windows con Docker Desktop | macOS | macOS, Linux | Linux, macOS, Windows |
 | En segundo plano | nada cuando termina el último contenedor (Mac: un proceso en espera de 2 MiB) | `dockerd`, `containerd`, un shim por contenedor | una VM Linux con Docker Engine | una VM de Lima con Docker o containerd | un daemon; en macOS y Windows, una VM pequeña |
 | Almacenamiento de imágenes | archivos, cada uno una vez | capas | capas | capas | capas, se desempaquetan al primer uso |
 | Mac: arranque con `docker run`, mediana² | 14.4 ms | 97.4 ms | 90.4 ms | 73.6 ms | 11.8 ms |

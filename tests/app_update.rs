@@ -194,7 +194,7 @@ fn the_bundled_cli_updates_its_own_app_from_a_desktop_only_release() {
     let new_app = fake_app(release_dir.path(), version);
     let bundled_cli = new_app.join("Contents/MacOS/podbag");
     std::fs::copy(env!("CARGO_BIN_EXE_podbag"), &bundled_cli).unwrap();
-    // Intel builds can be unsigned. Sign nested code before sealing the app bundle.
+    // Sign nested code before sealing the app bundle.
     let sign = Path::new(env!("CARGO_MANIFEST_DIR")).join("dev/macos/sign.sh");
     assert!(
         Command::new(sign)

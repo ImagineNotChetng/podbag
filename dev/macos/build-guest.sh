@@ -1,6 +1,5 @@
 #!/bin/bash
-# Build the podbag VM guest for macOS on Linux of the Mac's CPU: arm64 for Apple silicon
-# (the lima VM: `dev/vm.sh run dev/macos/build-guest.sh`), x86_64 for Intel Macs.
+# Build the Apple Silicon VM guest on arm64 Linux (dev/vm.sh run dev/macos/build-guest.sh).
 # Writes target/vm/{Image, Image.zst, initramfs.gz, disk.zst, arch} in the repository.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -8,17 +7,13 @@ repo=$(pwd)
 version=6.18.64
 work=${PODBAG_GUEST_WORK:-$HOME/podbag-guest}
 out=$repo/target/vm
-mkdir -p "$work" "$out"
-
-# The guest's CPU is this machine's. Virtualization.framework boots an arm64 Image on Apple
-# silicon and a bzImage on an Intel Mac; both are written as `Image`.
 arch=$(uname -m)
-case $arch in
-  aarch64) kernel_arch=arm64 kernel_target=Image cpu_config=kernel-arm64.config ;;
-  x86_64) kernel_arch=x86 kernel_target=bzImage cpu_config=kernel-x86_64.config ;;
-  *) echo "no podbag VM guest for $arch" >&2; exit 1 ;;
-esac
-fragments=("$repo/dev/macos/kernel.config" "$repo/dev/macos/$cpu_config")
+if [[ $(uname -s) != Linux || $arch != aarch64 ]]; then
+  echo "Build the macOS guest on arm64 Linux" >&2
+  exit 1
+fi
+mkdir -p "$work" "$out"
+fragments=("$repo/dev/macos/kernel.config" "$repo/dev/macos/kernel-arm64.config")
 
 if ! command -v go >/dev/null; then sudo -n apt-get install -y -q golang-go >/dev/null; fi
 need=()
@@ -58,8 +53,8 @@ missing=$(grep -hE '^CONFIG_[A-Z0-9_]+=' "${fragments[@]}" | while IFS= read -r 
   if [ "$want" = n ]; then [ -z "$have" ] || echo "$opt=$have"; else [ "$have" = "$want" ] || echo "$opt (want $want, have ${have:-unset})"; fi
 done)
 [ -z "$missing" ] || { echo "kernel options not set:"; echo "$missing"; exit 1; }
-make -s -j"$(nproc)" "$kernel_target"
-cp "arch/$kernel_arch/boot/$kernel_target" "$out/Image"
+make -s -j"$(nproc)" Image
+cp arch/arm64/boot/Image "$out/Image"
 # What a release build of podbag carries (`--features embed-guest`).
 zstd -q -19 -T0 -f "$out/Image" -o "$out/Image.zst"
 

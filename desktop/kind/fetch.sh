@@ -1,9 +1,9 @@
 #!/bin/sh
 # Fetch a pinned upstream Kind executable for a desktop package.
-# Usage: sh desktop/kind/fetch.sh darwin|linux amd64|arm64 DESTINATION
+# Usage: sh desktop/kind/fetch.sh (darwin arm64 | linux amd64 | linux arm64) DESTINATION
 set -eu
 [ "$#" -eq 3 ] || {
-  echo "usage: $0 darwin|linux amd64|arm64 DESTINATION" >&2
+  echo "usage: $0 (darwin arm64 | linux amd64 | linux arm64) DESTINATION" >&2
   exit 2
 }
 
