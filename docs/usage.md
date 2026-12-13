@@ -1244,8 +1244,13 @@ podbag compose -f compose.yaml -f dev.yaml up -d
   `https://example.org/app.git#main:backend`. The part after `#` selects a
   branch, tag or commit and an optional subdirectory. Omit it to build from
   the default branch. Use `git+https://` for repositories without a `.git`
-  suffix. Git submodules are not fetched. For an archive or Git tree, keep
-  `dockerfile` inside the selected context. Only a build fetches remote data.
+  suffix. For an archive or Git tree, keep `dockerfile` inside the selected
+  context. Only a build fetches remote data.
+- Git contexts include nested submodules at the commits recorded by their
+  parent repositories. A subdirectory can point inside a submodule. Podbag
+  skips unrelated submodules and excludes Git metadata directories and files
+  named `.git`. Use HTTP(S), SSH, Git or relative submodule URLs. A local
+  file URL or an unavailable commit stops the build before the builder runs.
 - `up -d [SERVICE...]` builds missing images, pulls other missing images and starts one
   container per service in dependency order. `up -d --build` rebuilds first.
   A changed image ID replaces the built service's container. Keep persistent

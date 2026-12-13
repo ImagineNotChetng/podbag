@@ -492,14 +492,16 @@ services:
         (
             "git",
             r#"#!/bin/sh
+[ "$1" = -c ] && shift 2
 case "$1" in
-  init) exit 0 ;;
+  init|reset|ls-tree) exit 0 ;;
+  remote) [ "$*" = "remote add origin https://example.org/repo.git" ] ;;
   fetch)
     case "$*" in
-      *" -- https://example.org/repo.git v2") exit "$FETCH_STATUS" ;;
+      *" -- origin v2") exit "$FETCH_STATUS" ;;
       *) exit 92 ;;
     esac ;;
-  archive) printf '%s\n' "$*" ;;
+  archive) printf '%s\n' "$*"; exit "$ARCHIVE_STATUS" ;;
   *) exit 93 ;;
 esac
 "#,
@@ -516,8 +518,10 @@ esac
         Ok(cmd) => cmd,
         Err(error) => return Err(error.into()),
     };
-    cmd.args(["build", "app"]);
-    let out = match cmd.env("FETCH_STATUS", "0").output() {
+    cmd.args(["build", "app"])
+        .env("FETCH_STATUS", "0")
+        .env("ARCHIVE_STATUS", "0");
+    let out = match cmd.output() {
         Ok(out) => out,
         Err(error) => return Err(error.into()),
     };
@@ -528,19 +532,25 @@ esac
     );
     assert_eq!(
         out.stdout,
-        b"build --tag test-app --file ci/Containerfile -\narchive --format=tar FETCH_HEAD:src\n"
+        b"build --tag test-app --file ci/Containerfile -\narchive --format=tar HEAD:src\n"
     );
-    let out = match cmd.env("FETCH_STATUS", "19").output() {
-        Ok(out) => out,
-        Err(error) => return Err(error.into()),
-    };
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        error.contains("git fetch failed") && error.contains("19"),
-        "{error}"
-    );
+    for (fetch, archive, reason) in [
+        ("19", "0", "git fetch failed"),
+        ("0", "19", "git archive failed"),
+    ] {
+        let out = match cmd
+            .env("FETCH_STATUS", fetch)
+            .env("ARCHIVE_STATUS", archive)
+            .output()
+        {
+            Ok(out) => out,
+            Err(error) => return Err(error.into()),
+        };
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(reason) && error.contains("19"), "{error}");
+    }
     Ok(())
 }
 
@@ -618,5 +628,145 @@ fn http_context_reaches_the_builder_only_after_a_successful_download() -> Result
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn git_context_uses_pinned_nested_modules_and_skips_unrelated_repositories() -> Result {
+    let dir = match fixture(&[
+        (
+            "compose.yml",
+            "name: test\nservices: {app: {build: 'ssh://fixture/app.git#v1:$SCOPE'}}",
+        ),
+        ("builder", "#!/bin/sh\n/bin/cat\n"),
+        (
+            "ssh",
+            r#"case "$*" in
+  *"'/app.git'") repo=app ;;
+  *"'/lib.git'") repo=lib ;;
+  *"'/leaf.git'") repo=leaf ;;
+  *) exit 88 ;;
+esac
+exec git upload-pack "$FIXTURE/$repo"
+"#,
+        ),
+        (
+            "setup",
+            r#"set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+for name in leaf lib app; do
+    git init -q --template= "$name"
+done
+cd leaf
+echo pinned > message
+echo "hidden export-ignore" > .gitattributes
+echo hidden > hidden
+git add .
+git commit -qm pinned
+leaf=$(git rev-parse HEAD)
+echo latest > message
+git commit -qam latest
+cd ../lib
+git config -f .gitmodules submodule.nested.path 'nested lib'
+git config -f .gitmodules submodule.nested.url ../leaf.git
+git update-index --add --cacheinfo 160000,"$leaf","nested lib"
+git add .gitmodules
+git commit -qm library
+lib=$(git rev-parse HEAD)
+cd ../app
+mkdir src
+echo "FROM scratch" > src/Dockerfile
+git config -f .gitmodules submodule.library.path src/lib
+git config -f .gitmodules submodule.library.url ../lib.git
+git config -f .gitmodules submodule.outside.path outside
+git config -f .gitmodules submodule.outside.url "file://$FIXTURE/leaf"
+git update-index --add --cacheinfo 160000,"$lib",src/lib
+git update-index --add --cacheinfo 160000,"$leaf",outside
+git add .gitmodules src/Dockerfile
+git commit -qm project
+git tag v1
+"#,
+        ),
+    ]) {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    let setup = match Command::new("sh")
+        .arg("setup")
+        .current_dir(dir.path())
+        .env("FIXTURE", dir.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.org")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.org")
+        .output()
+    {
+        Ok(out) => out,
+        Err(error) => return Err(error.into()),
+    };
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let path = match std::env::var_os("PATH") {
+        Some(path) => path,
+        None => return Err("Git test requires PATH".into()),
+    };
+    let mut cmd = match builder(dir.path()) {
+        Ok(cmd) => cmd,
+        Err(error) => return Err(error.into()),
+    };
+    cmd.arg("build")
+        .env("PATH", path)
+        .env("FIXTURE", dir.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_SSH_COMMAND", "sh \"$FIXTURE/ssh\"")
+        .env("GIT_SSH_VARIANT", "ssh");
+    for (scope, output, nested) in [
+        ("src", "app-tree", "lib/nested lib"),
+        ("src/lib/nested lib", "leaf-tree", ""),
+    ] {
+        let out = match cmd.env("SCOPE", scope).output() {
+            Ok(out) => out,
+            Err(error) => return Err(error.into()),
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dest = dir.path().join(output);
+        match tar::Archive::new(out.stdout.as_slice()).unpack(&dest) {
+            Ok(()) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let leaf = dest.join(nested);
+        match fs::read_to_string(leaf.join("message")) {
+            Ok(message) => assert_eq!(message, "pinned\n"),
+            Err(error) => return Err(error.into()),
+        }
+        for name in [
+            dest.join(".git"),
+            leaf.join(".git"),
+            leaf.join("hidden"),
+            dest.join("outside"),
+        ] {
+            match name.try_exists() {
+                Ok(false) => continue,
+                Ok(true) => return Err(format!("unexpected file {}", name.display()).into()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let out = match cmd.env("SCOPE", "").output() {
+        Ok(out) => out,
+        Err(error) => return Err(error.into()),
+    };
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(out.stdout.is_empty());
+    assert!(error.contains("cannot fetch submodule outside"), "{error}");
     Ok(())
 }

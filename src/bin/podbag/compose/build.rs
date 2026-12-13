@@ -1,4 +1,5 @@
 mod context;
+mod git;
 
 use super::Result;
 use super::project::{Project, Service, bindings};

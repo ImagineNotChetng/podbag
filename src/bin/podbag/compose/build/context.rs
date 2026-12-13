@@ -1,10 +1,10 @@
-use super::Result;
+use super::{Result, git};
 use podbag::build::plan::{Packing, packing};
 use serde::Deserialize;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -15,7 +15,7 @@ pub(super) enum Context {
     Git {
         url: String,
         reference: String,
-        tree: String,
+        subdir: PathBuf,
     },
 }
 
@@ -73,15 +73,15 @@ impl TryFrom<String> for Context {
             }
             name => name,
         };
-        let tree = match subdir {
-            "" | "." => "FETCH_HEAD".into(),
-            dir if relative(Path::new(dir)) => format!("FETCH_HEAD:{}", dir.trim_end_matches('/')),
+        let subdir = match subdir {
+            "" | "." => PathBuf::new(),
+            dir if relative(Path::new(dir)) => Path::new(dir).components().collect(),
             _ => return Err("Git subdirectory must be inside the context".into()),
         };
         Ok(Self::Git {
             url: url.into(),
             reference: reference.into(),
-            tree,
+            subdir,
         })
     }
 }
@@ -96,8 +96,8 @@ impl Context {
             Self::Git {
                 url,
                 reference,
-                tree,
-            } => remote_input(cmd, |file| git_archive(url, reference, tree, file)),
+                subdir,
+            } => remote_input(cmd, |file| git::archive(url, reference, subdir, file)),
             Self::Http(url) => remote_input(cmd, |file| download(url, file, dockerfile)),
         }
     }
@@ -149,69 +149,5 @@ fn download(url: &str, file: &mut File, dockerfile: Option<&Path>) -> Result<()>
         Ok(size) if plain && size > MAX_DOCKERFILE => Err("remote Dockerfile exceeds 4 MiB".into()),
         Ok(_) => Ok(()),
         Err(error) => Err(error.into()),
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-enum GitError {
-    #[error("cannot run git {operation}: {source}")]
-    Launch {
-        operation: &'static str,
-        source: io::Error,
-    },
-    #[error("git {operation} failed with {status}")]
-    Failed {
-        operation: &'static str,
-        status: ExitStatus,
-    },
-    #[error("{source}, cannot remove temporary repository: {cleanup}")]
-    Cleanup {
-        source: Box<dyn std::error::Error>,
-        cleanup: io::Error,
-    },
-}
-
-fn git_archive(url: &str, reference: &str, tree: &str, file: &File) -> Result<()> {
-    let output = match file.try_clone() {
-        Ok(output) => output,
-        Err(error) => return Err(error.into()),
-    };
-    let repo = match tempfile::tempdir() {
-        Ok(repo) => repo,
-        Err(error) => return Err(error.into()),
-    };
-    let git = |operation, args: &[&str], stdout: Stdio| -> Result<()> {
-        let status = Command::new("git")
-            .current_dir(repo.path())
-            .env("GIT_DIR", repo.path())
-            .env("GIT_ALLOW_PROTOCOL", "http:https:ssh:git")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg(operation)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .status();
-        match status {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(GitError::Failed { operation, status }.into()),
-            Err(source) => Err(GitError::Launch { operation, source }.into()),
-        }
-    };
-    let fetch = [
-        "--quiet",
-        "--depth=1",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        url,
-        reference,
-    ];
-    let result = git("init", &["--bare", "--quiet"], Stdio::null())
-        .and_then(|()| git("fetch", &fetch, Stdio::null()))
-        .and_then(|()| git("archive", &["--format=tar", tree], output.into()));
-    match (result, repo.close()) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Err(source), Err(cleanup)) => Err(GitError::Cleanup { source, cleanup }.into()),
     }
 }
