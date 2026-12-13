@@ -1,12 +1,12 @@
-use super::Result;
+use super::{Result, build::Build, files};
 use podbag::health::{HealthSettings, parse_duration};
 use podbag::image::{reference::Reference, registry::sha256_hex};
 use podbag::{network, restart::RestartPolicy, volume};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::path::{Path, PathBuf};
-use std::{env, fs};
 use yaml_serde::Value as Yaml;
 
 pub(super) const OWNER: &str = "io.podbag.compose.project";
@@ -25,6 +25,7 @@ pub(super) struct Service {
     pub key: String,
     pub name: String,
     pub image: String,
+    pub build: Option<Build>,
     pub config: Value,
     pub dependencies: BTreeMap<String, Dependency>,
 }
@@ -49,11 +50,13 @@ struct Empty {}
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Definition {
-    image: String,
+    image: Option<String>,
+    build: Option<Build>,
     container_name: Option<String>,
     command: Option<Command>,
     entrypoint: Option<Command>,
-    environment: Option<ListOrMap<Option<Yaml>>>,
+    #[serde(deserialize_with = "bindings")]
+    environment: Vec<String>,
     working_dir: Option<String>,
     hostname: Option<String>,
     user: Option<String>,
@@ -62,7 +65,7 @@ struct Definition {
     volumes: Vec<String>,
     tmpfs: Vec<String>,
     networks: Vec<String>,
-    depends_on: Option<ListOrMap<Dependency>>,
+    depends_on: BTreeMap<String, Dependency>,
     restart: String,
     stop_grace_period: Option<String>,
     healthcheck: Option<Healthcheck>,
@@ -91,13 +94,6 @@ impl Command {
             Self::Args(args) => args.into_iter().map(scalar).collect(),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ListOrMap<T> {
-    List(Vec<String>),
-    Map(BTreeMap<String, T>),
 }
 
 #[derive(Deserialize, Default)]
@@ -145,60 +141,23 @@ impl Healthcheck {
     }
 }
 
-fn check_dollars(value: &mut Yaml) -> Result<()> {
-    match value {
-        Yaml::Mapping(map) => {
-            for child in map.values_mut() {
-                check_dollars(child)?;
-            }
-        }
-        Yaml::Sequence(list) => {
-            for child in list {
-                check_dollars(child)?;
-            }
-        }
-        Yaml::String(text) if text.contains('$') => {
-            if text.split("$$").any(|part| part.contains('$')) {
-                return Err(
-                    "variable interpolation requires Docker Compose, use $$ for a literal dollar"
-                        .into(),
-                );
-            }
-            *text = text.replace("$$", "$");
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn discover() -> Result<PathBuf> {
-    for dir in env::current_dir()?.ancestors() {
-        for file in [
-            "compose.yaml",
-            "compose.yml",
-            "docker-compose.yaml",
-            "docker-compose.yml",
-        ] {
-            let path = dir.join(file);
-            if path.try_exists()? {
-                return Ok(path);
-            }
-        }
-    }
-    Err("no Compose file found, use -f FILE".into())
+#[derive(Debug, thiserror::Error)]
+#[error("service {key}: {source}")]
+struct ServiceError {
+    key: String,
+    source: Box<dyn std::error::Error>,
 }
 
 impl Project {
-    pub fn load(path: Option<PathBuf>, name: Option<String>) -> Result<Self> {
-        let path = match path {
-            Some(path) => std::path::absolute(path)?,
-            None => discover()?,
+    pub fn load(paths: Vec<PathBuf>, env_files: &[PathBuf], name: Option<String>) -> Result<Self> {
+        let (dir, source) = match files::load(paths, env_files) {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(error),
         };
-        let dir = path.parent().ok_or("missing project directory")?;
-        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut source: Yaml = yaml_serde::from_str(&text)?;
-        check_dollars(&mut source)?;
-        let file = File::deserialize(&source)?;
+        let file = match File::deserialize(&source) {
+            Ok(file) => file,
+            Err(error) => return Err(error.into()),
+        };
         if file.services.is_empty() {
             return Err("no services defined".into());
         }
@@ -240,9 +199,10 @@ impl Project {
         let mut pending = BTreeMap::new();
         let mut names = BTreeSet::new();
         for (key, def) in file.services {
-            let service = project
-                .service_config(&key, def, dir)
-                .map_err(|e| format!("service {key}: {e}"))?;
+            let service = match project.service_config(&key, def, &dir) {
+                Ok(service) => service,
+                Err(source) => return Err(ServiceError { key, source }.into()),
+            };
             if !names.insert(service.name.clone()) {
                 return Err(format!("duplicate container name {}", service.name).into());
             }
@@ -282,7 +242,25 @@ impl Project {
 
     fn service_config(&mut self, key: &str, def: Definition, dir: &Path) -> Result<Service> {
         network::check_alias(key)?;
-        Reference::parse(&def.image)?;
+        let build = match def.build {
+            Some(mut build) => match build.resolve(dir) {
+                Ok(()) => Some(build),
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let image = match def.image {
+            Some(image) => image,
+            None if build.is_some() => format!("{}-{}", self.name, key.to_ascii_lowercase()),
+            None => return Err("expected image or build".into()),
+        };
+        match Reference::parse(&image) {
+            Ok(reference) if build.is_some() && reference.digest.is_some() => {
+                return Err("a build needs an image tag, not a digest".into());
+            }
+            Ok(_) => (),
+            Err(error) => return Err(error.into()),
+        }
         let name = match def.container_name {
             Some(name) => name,
             None => format!("{}-{key}-1", self.name),
@@ -330,19 +308,11 @@ impl Project {
             .transpose()?
             .map(|d| i64::try_from(d.as_nanos().div_ceil(1_000_000_000)))
             .transpose()?;
-        let dependencies = match def.depends_on {
-            None => BTreeMap::new(),
-            Some(ListOrMap::List(list)) => list
-                .into_iter()
-                .map(|k| (k, Dependency::default()))
-                .collect(),
-            Some(ListOrMap::Map(map)) => map,
-        };
         let mut config = json!({
-            "Image": def.image,
+            "Image": image,
             "Cmd": def.command.map(Command::args).transpose()?,
             "Entrypoint": def.entrypoint.map(Command::args).transpose()?,
-            "Env": environment(def.environment)?,
+            "Env": def.environment,
             "WorkingDir": def.working_dir,
             "User": def.user,
             "Hostname": def.hostname,
@@ -361,41 +331,32 @@ impl Project {
         Ok(Service {
             key: key.into(),
             name,
-            image: def.image,
+            image,
+            build,
             config,
-            dependencies,
+            dependencies: def.depends_on,
         })
     }
 }
 
-fn environment(values: Option<ListOrMap<Option<Yaml>>>) -> Result<Vec<String>> {
-    let entries = match values {
-        None => return Ok(Vec::new()),
-        Some(ListOrMap::List(list)) => list,
-        Some(ListOrMap::Map(map)) => map
-            .into_iter()
-            .map(|(key, value)| match value {
-                Some(value) => Ok(format!("{key}={}", scalar(value)?)),
-                None => Ok(key),
-            })
-            .collect::<Result<_>>()?,
+pub(super) fn bindings<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let entries = match BTreeMap::<String, Option<Yaml>>::deserialize(input) {
+        Ok(entries) => entries,
+        Err(error) => return Err(error),
     };
-    let mut env = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if entry.is_empty() || entry.starts_with('=') {
-            return Err("empty environment key".into());
-        }
-        if entry.contains('=') {
-            env.push(entry);
-            continue;
-        }
-        match env::var(&entry) {
-            Ok(value) => env.push(format!("{entry}={value}")),
-            Err(env::VarError::NotPresent) => {}
-            Err(e) => return Err(e.into()),
+    let mut values = Vec::with_capacity(entries.len());
+    for (name, value) in entries {
+        match value {
+            Some(value) => match scalar(value) {
+                Ok(text) => values.push(format!("{name}={text}")),
+                Err(error) => return Err(serde::de::Error::custom(error)),
+            },
+            None => continue,
         }
     }
-    Ok(env)
+    Ok(values)
 }
 
 fn ordered_services(mut pending: BTreeMap<String, Service>) -> Result<Vec<Service>> {

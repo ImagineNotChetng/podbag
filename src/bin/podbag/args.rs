@@ -36,7 +36,7 @@ pub enum Cmd {
     Run(RunArgs),
     /// Run Docker Compose against Podbag
     ///
-    /// Uses the installed Docker Compose plugin when available, otherwise runs image-based
+    /// Uses the installed Docker Compose plugin when available, otherwise builds and runs
     /// projects directly. Set PODBAG_COMPOSE_PROVIDER=native to always use Podbag.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(disable_help_flag = true)]

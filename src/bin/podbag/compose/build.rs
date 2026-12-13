@@ -1,0 +1,111 @@
+use super::Result;
+use super::project::{Project, Service, bindings};
+use podbag::client::podbag_program;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Build {
+    context: PathBuf,
+    dockerfile: Option<PathBuf>,
+    #[serde(deserialize_with = "bindings")]
+    args: Vec<String>,
+    target: Option<String>,
+    network: Option<String>,
+    no_cache: bool,
+    pull: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum BuildError {
+    #[error("cannot start the build for {service}: {source}")]
+    Launch {
+        service: String,
+        source: std::io::Error,
+    },
+    #[error("build for {service} failed with {status}")]
+    Failed { service: String, status: ExitStatus },
+}
+
+impl Build {
+    pub fn resolve(&mut self, dir: &Path) -> Result<()> {
+        let context = match self.context.to_str() {
+            Some(path) => path,
+            None => return Err("build context must be UTF-8".into()),
+        };
+        if context.contains("://") || context == "-" {
+            return Err("build.context must be a local directory".into());
+        }
+        self.context = dir.join(&self.context);
+        Ok(())
+    }
+
+    pub fn run(&self, service: &Service, no_cache: bool, pull: bool) -> Result<()> {
+        let mut cmd = Command::new(podbag_program());
+        cmd.args(["build", "--tag", &service.image]);
+        match &self.dockerfile {
+            Some(path) => {
+                cmd.arg("--file").arg(self.context.join(path));
+            }
+            None => (),
+        }
+        for arg in &self.args {
+            cmd.arg("--build-arg").arg(arg);
+        }
+        for (flag, value) in [("--target", &self.target), ("--network", &self.network)] {
+            match value {
+                Some(value) => {
+                    cmd.arg(flag).arg(value);
+                }
+                None => continue,
+            }
+        }
+        if self.no_cache || no_cache {
+            cmd.arg("--no-cache");
+        }
+        if self.pull || pull {
+            cmd.arg("--pull");
+        }
+        match cmd.arg(&self.context).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(BuildError::Failed {
+                service: service.key.clone(),
+                status,
+            }
+            .into()),
+            Err(source) => Err(BuildError::Launch {
+                service: service.key.clone(),
+                source,
+            }
+            .into()),
+        }
+    }
+}
+
+impl Project {
+    pub fn build(&self, selected: &[String], no_cache: bool, pull: bool) -> Result<()> {
+        for key in selected {
+            match self.service(key) {
+                Ok(service) if service.build.is_some() => continue,
+                Ok(_) => return Err(format!("{key} has no build configuration").into()),
+                Err(error) => return Err(error),
+            }
+        }
+        for service in &self.services {
+            if !selected.is_empty() && !selected.contains(&service.key) {
+                continue;
+            }
+            let build = match &service.build {
+                Some(build) => build,
+                None => continue,
+            };
+            match build.run(service, no_cache, pull) {
+                Ok(()) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}

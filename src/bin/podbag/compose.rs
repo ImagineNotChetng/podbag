@@ -1,3 +1,6 @@
+mod build;
+mod files;
+mod interpolate;
 mod project;
 mod runtime;
 
@@ -16,12 +19,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     name = "podbag compose",
     bin_name = "podbag compose",
-    about = "Run image-based Compose projects directly with Podbag"
+    about = "Build and run Compose projects directly with Podbag"
 )]
 struct Options {
-    /// Read a Compose file instead of searching the current directory and its parents
+    /// Merge Compose files in the order given
     #[arg(short, long)]
-    file: Option<PathBuf>,
+    file: Vec<PathBuf>,
+    /// Load variables for interpolation (repeatable)
+    #[arg(long)]
+    env_file: Vec<PathBuf>,
     /// Override the project name
     #[arg(short, long)]
     project_name: Option<String>,
@@ -40,10 +46,21 @@ enum Action {
         #[arg(short, long, conflicts_with = "services")]
         quiet: bool,
     },
+    /// Build all services or just the ones named
+    Build {
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long)]
+        pull: bool,
+        services: Vec<String>,
+    },
     /// Start the project in the background
     Up {
         #[arg(short, long, required = true)]
         detach: bool,
+        /// Rebuild images before starting containers
+        #[arg(long)]
+        build: bool,
     },
     /// Stop and remove project containers and networks
     Down {
@@ -91,34 +108,67 @@ pub fn run(args: Vec<OsString>) -> i32 {
 }
 
 fn dispatch(args: Vec<OsString>) -> Result<()> {
-    if let Some(mut docker) = plugin()? {
-        return Err(docker.args(args).exec().into());
+    match plugin() {
+        Ok(Some(mut docker)) => return Err(docker.args(args).exec().into()),
+        Ok(None) => (),
+        Err(error) => return Err(error),
     }
     let options = Options::parse_from(std::iter::once(OsString::from("compose")).chain(args));
     if matches!(options.action, Action::Version) {
-        writeln!(
+        return match writeln!(
             io::stdout().lock(),
             "Podbag Compose {}",
             env!("CARGO_PKG_VERSION")
-        )?;
-        return Ok(());
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(error.into()),
+        };
     }
-    let project = Project::load(options.file, options.project_name)?;
-    if let Action::Config { services, quiet } = options.action {
-        let mut out = io::stdout().lock();
-        if services {
-            for service in &project.services {
-                writeln!(out, "{}", service.key)?;
+    let project = match Project::load(options.file, &options.env_file, options.project_name) {
+        Ok(project) => project,
+        Err(error) => return Err(error),
+    };
+    match &options.action {
+        Action::Config { services, quiet } => {
+            let mut out = io::stdout().lock();
+            if *services {
+                for service in &project.services {
+                    match writeln!(out, "{}", service.key) {
+                        Ok(()) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            } else if !quiet {
+                match yaml_serde::to_writer(&mut out, &project.source) {
+                    Ok(()) => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
-        } else if !quiet {
-            yaml_serde::to_writer(out, &project.source)?;
+            return match out.flush() {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
         }
-        return Ok(());
+        Action::Build {
+            services,
+            no_cache,
+            pull,
+        } => return project.build(services, *no_cache, *pull),
+        Action::Up { build: true, .. } => match project.build(&[], false, false) {
+            Ok(()) => (),
+            Err(error) => return Err(error),
+        },
+        _ => (),
     }
     let program = podbag_program();
-    let endpoint = Endpoint::podbag_default(&program)?;
-    endpoint.ensure_running(&program, true)?;
-    let client = Client::new(endpoint);
+    let endpoint = match Endpoint::podbag_default(&program) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return Err(error.into()),
+    };
+    let client = match endpoint.ensure_running(&program, true) {
+        Ok(()) => Client::new(endpoint),
+        Err(error) => return Err(error.into()),
+    };
     match options.action {
         Action::Up { .. } => project.up(&client, None),
         Action::Down { volumes, timeout } => project.down(&client, volumes, timeout),
@@ -132,7 +182,7 @@ fn dispatch(args: Vec<OsString>) -> Result<()> {
         Action::Run {
             service, command, ..
         } => project.run_once(&client, &service, command),
-        Action::Version | Action::Config { .. } => Ok(()),
+        Action::Build { .. } | Action::Version | Action::Config { .. } => Ok(()),
     }
 }
 

@@ -1,6 +1,6 @@
 use super::Result;
 use super::project::{Condition, HASH, OWNER, Project, SERVICE, Service};
-use podbag::client::{Client, Kind, podbag_program, registry_auth};
+use podbag::client::{ApiError, Client, Kind, podbag_program, registry_auth};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
@@ -23,7 +23,7 @@ fn id(value: &Value) -> Result<&str> {
 }
 
 impl Project {
-    fn service(&self, key: &str) -> Result<&Service> {
+    pub(super) fn service(&self, key: &str) -> Result<&Service> {
         self.services
             .iter()
             .find(|s| s.key == key)
@@ -108,27 +108,25 @@ impl Project {
             if one_off.is_some_and(|target| target.key == service.key) {
                 break;
             }
-            match self.container(client, service)? {
-                Some(current) => {
-                    if current["Config"]["Labels"][HASH] != service.config["Labels"][HASH] {
-                        return Err(format!(
-                            "{} changed, run compose down before starting it again",
-                            service.name
-                        )
-                        .into());
-                    }
-                    match current["State"]["Running"].as_bool() {
-                        Some(true) => continue,
-                        Some(false) => client.container_action(id(&current)?, "start")?,
-                        None => return Err("missing container state".into()),
-                    }
-                }
-                None => {
-                    service.ensure_image(client)?;
-                    client.run_config(&service.name, &service.config)?;
-                }
+            let result = match self.container(client, service) {
+                Ok(Some(current)) => service.resume(client, &current),
+                Ok(None) => match service.ensure_image(client) {
+                    Ok(()) => client
+                        .run_config(&service.name, &service.config)
+                        .map(|_| true)
+                        .map_err(Into::into),
+                    Err(error) => return Err(error),
+                },
+                Err(error) => return Err(error),
+            };
+            match result {
+                Ok(false) => continue,
+                Ok(true) => match writeln!(io::stderr().lock(), "{} started", service.name) {
+                    Ok(()) => continue,
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) => return Err(error),
             }
-            writeln!(io::stderr().lock(), "{} started", service.name)?;
         }
         Ok(())
     }
@@ -278,12 +276,111 @@ impl Project {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{source}, could not restore container {id}: {recovery}")]
+struct RestoreError {
+    id: String,
+    source: ApiError,
+    recovery: ApiError,
+}
+
 impl Service {
-    fn ensure_image(&self, client: &Client) -> Result<()> {
-        if inspect(client, Kind::Images, &self.image)?.is_none() {
-            let auth = registry_auth(&self.image);
-            client.pull_auth(&self.image, auth.as_deref(), |_| {})?;
+    fn resume(&self, client: &Client, current: &Value) -> Result<bool> {
+        let id = match id(current) {
+            Ok(id) => id,
+            Err(error) => return Err(error),
+        };
+        let running = match current.pointer("/State/Running").and_then(Value::as_bool) {
+            Some(running) => running,
+            None => return Err("missing container state".into()),
+        };
+        if self.build.is_some() {
+            let image = match client.inspect(Kind::Images, &self.image) {
+                Ok(image) => image,
+                Err(error) => return Err(error.into()),
+            };
+            match (
+                current.get("Image").and_then(Value::as_str),
+                image.get("Id").and_then(Value::as_str),
+            ) {
+                (Some(old), Some(new)) if old != new => return self.replace(client, id, running),
+                (Some(_), Some(_)) => (),
+                _ => return Err("cannot determine the built image ID".into()),
+            }
         }
-        Ok(())
+        let hash = |value: &Value| {
+            value
+                .get("Labels")
+                .and_then(|labels| labels.get(HASH))
+                .cloned()
+        };
+        match (current.get("Config").and_then(hash), hash(&self.config)) {
+            (Some(old), Some(new)) if old == new => (),
+            _ => {
+                return Err(format!(
+                    "{} changed, run compose down before starting it again",
+                    self.name
+                )
+                .into());
+            }
+        }
+        if running {
+            return Ok(false);
+        }
+        match client.container_action(id, "start") {
+            Ok(()) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn replace(&self, client: &Client, id: &str, running: bool) -> Result<bool> {
+        match client.rename(id, &format!("podbag-previous-{id}")) {
+            Ok(()) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let stopped = match running {
+            true => client.container_action(id, "stop"),
+            false => Ok(()),
+        };
+        let source = match stopped.and_then(|()| client.run_config(&self.name, &self.config)) {
+            Ok(_) => {
+                return match client.remove(Kind::Containers, id, false) {
+                    Ok(()) => Ok(true),
+                    Err(error) => Err(error.into()),
+                };
+            }
+            Err(error) => error,
+        };
+        let restored = match client.rename(id, &self.name) {
+            Ok(()) if running => client.container_action(id, "start"),
+            result => result,
+        };
+        match restored {
+            Ok(()) => Err(source.into()),
+            Err(recovery) => Err(RestoreError {
+                id: id.into(),
+                source,
+                recovery,
+            }
+            .into()),
+        }
+    }
+
+    fn ensure_image(&self, client: &Client) -> Result<()> {
+        match inspect(client, Kind::Images, &self.image) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => (),
+            Err(error) => return Err(error),
+        }
+        match &self.build {
+            Some(build) => build.run(self, false, false),
+            None => {
+                let auth = registry_auth(&self.image);
+                match client.pull_auth(&self.image, auth.as_deref(), |_| {}) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
+            }
+        }
     }
 }

@@ -372,3 +372,44 @@ volumes:
             .is_empty()
     );
 }
+
+#[test]
+fn native_rebuild_uses_the_override_and_replaces_only_a_changed_image() -> std::io::Result<()> {
+    let mut p =
+        project("services: {web: {build: ., command: [sleep, 300], stop_grace_period: 0s}}");
+    p.sb.env
+        .push(("PODBAG_COMPOSE_PROVIDER".into(), "native".into()));
+    let dockerfile = format!(
+        "FROM {}/img:v1\nARG MESSAGE\nENV BUILT=$MESSAGE\n",
+        p._reg.host
+    );
+    match std::fs::write(p.file.with_file_name("Dockerfile"), dockerfile) {
+        Ok(()) => (),
+        Err(error) => return Err(error),
+    }
+    let extra = p.file.with_file_name("override.yaml");
+    match std::fs::write(
+        &extra,
+        "services: {web: {build: {args: {MESSAGE: '${GREETING_452:-first}'}}}}",
+    ) {
+        Ok(()) => (),
+        Err(error) => return Err(error),
+    }
+    let path = match extra.to_str() {
+        Some(path) => path,
+        None => return Err(std::io::Error::other("non-UTF8 test path")),
+    };
+    let up = ["-f", path, "up", "-d", "--build"];
+    let read = ["-f", path, "exec", "-T", "web", "printenv", "BUILT"];
+    p.compose_ok(&up);
+    assert_eq!(p.compose_ok(&read).trim(), "first");
+    let ids = ["ps", "--format", "{{.ID}}"];
+    let first = p.compose_ok(&ids);
+    p.compose_ok(&up);
+    assert_eq!(p.compose_ok(&ids), first);
+    p.sb.env.push(("GREETING_452".into(), "second".into()));
+    p.compose_ok(&up);
+    assert_ne!(p.compose_ok(&ids), first);
+    assert_eq!(p.compose_ok(&read).trim(), "second");
+    Ok(())
+}

@@ -14,7 +14,7 @@ volumes:
   data: {}
 ",
     )?;
-    Project::load(Some(file.path().into()), Some("test".into()))
+    Project::load(vec![file.path().into()], &[], Some("test".into()))
 }
 
 #[test]
@@ -81,5 +81,84 @@ fn failed_start_reports_the_start_and_cleanup_errors() -> Result<()> {
         error.contains("port in use") && error.contains("cleanup failed"),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn missing_override_keeps_the_path_and_io_error() -> Result<()> {
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => return Err(error.into()),
+    };
+    let missing = dir.path().join("missing.yaml");
+    let error = match Project::load(vec![missing.clone()], &[], None) {
+        Ok(_) => return Err("accepted missing file".into()),
+        Err(error) => error,
+    };
+    let file = match error.downcast_ref::<super::files::FileError>() {
+        Some(file) => file,
+        None => return Err(error),
+    };
+    assert_eq!(file.path, missing);
+    let cause = match file.source.downcast_ref::<std::io::Error>() {
+        Some(cause) => cause,
+        None => return Err(error),
+    };
+    assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+    Ok(())
+}
+
+#[test]
+fn failed_replacement_restores_the_previous_container() -> Result<()> {
+    let mut project = match project() {
+        Ok(project) => project,
+        Err(error) => return Err(error),
+    };
+    match project.services.first_mut() {
+        Some(service) => service.build = Some(super::build::Build::default()),
+        None => return Err("missing web service".into()),
+    }
+    let id = "a".repeat(64);
+    let old = id.clone();
+    let engine = FakeEngine::start(move |method, path| match (method, path) {
+        ("GET", "/networks/test_default") => json(
+            200,
+            json!({
+                "Name":"test_default","Labels":{"io.podbag.compose.project":"test"}
+            }),
+        ),
+        ("GET", "/volumes/test_data") => json(
+            200,
+            json!({
+                "Name":"test_data","Labels":{"io.podbag.compose.project":"test"}
+            }),
+        ),
+        ("GET", "/containers/test-web-1/json") => json(
+            200,
+            json!({
+                "Name":"/test-web-1", "Id":old, "Image":"first", "State":{"Running":true},
+                "Config":{"Labels":{"io.podbag.compose.project":"test","io.podbag.compose.service":"web"}}
+            }),
+        ),
+        ("GET", "/images/alpine/json") => json(200, json!({"Id":"second"})),
+        ("POST", "/containers/create?name=test-web-1") => {
+            json(500, json!({"message":"invalid mount"}))
+        }
+        ("POST", _) => (204, "text/plain", Vec::new()),
+        _ => json(400, json!({"message":"unexpected request"})),
+    });
+    match project.up(&engine.client, None) {
+        Ok(()) => return Err("accepted failed replacement".into()),
+        Err(error) => assert_eq!(error.to_string(), "invalid mount"),
+    }
+    let requests = engine.requests();
+    assert!(
+        requests.ends_with(&[
+            format!("POST /containers/{id}/rename?name=test-web-1"),
+            format!("POST /containers/{id}/start"),
+        ]),
+        "{requests:?}"
+    );
+    assert!(!requests.iter().any(|r| r.starts_with("DELETE ")));
     Ok(())
 }
