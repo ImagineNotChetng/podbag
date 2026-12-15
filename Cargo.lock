@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "podbag"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "podbag-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "embed-resource",
  "gtk",

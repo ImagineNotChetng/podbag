@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.6.1 (2026-12-15)
+
+- Build and run Compose projects without the Docker CLI.
+- Install Podbag Desktop from native packages on Arch Linux x86_64 and Arch Linux ARM.
+- Accept the Greek letter mu as a microsecond unit in health check durations.
+- Align CLI table columns when values contain wide characters.
+- Ask for confirmation before shutting down a VM when the container count is unknown.
+
 - macOS now requires Apple Silicon. The CLI and Desktop for Intel Macs remain
   available in [v0.6.0](https://github.com/SteelCrab/podbag/releases/tag/v0.6.0).
 
