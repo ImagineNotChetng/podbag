@@ -1,0 +1,16 @@
+name: Podbag review signal
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.repository == 'SteelCrab/podbag' && github.event.review.user.login == 'SteelCrab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      # Fork reviews cannot use the project secret. Only signal the trusted workflow.
+      - run: echo "Maintainer review changed"

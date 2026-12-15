@@ -1,0 +1,61 @@
+name: Podbag project bot
+
+on:
+  issues:
+    types: [opened, reopened, closed, transferred]
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_run:
+    workflows: [Podbag review signal]
+    types: [completed]
+  schedule:
+    # Catch manual links, unlinks and missed events.
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply changes to the project
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'SteelCrab/podbag' &&
+      (github.event_name == 'workflow_dispatch' || vars.PODBAG_PROJECT_ENABLED == 'true') &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && github.event.comment.user.login == 'SteelCrab')) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    concurrency:
+      group: podbag-project-sync
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Only read main. Never consume PR code, artifacts or caches from the review run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: dev/ci/project_bot.py
+          sparse-checkout-cone-mode: false
+      - name: Reconcile project cards
+        env:
+          GH_TOKEN: ${{ secrets.PODBAG_PROJECT_TOKEN }}
+          APPLY: ${{ github.event_name != 'workflow_dispatch' || inputs.apply }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set PODBAG_PROJECT_TOKEN before enabling the project bot."
+            exit 1
+          fi
+          if [[ "$APPLY" == true ]]; then
+            python3 -B dev/ci/project_bot.py --apply
+          else
+            python3 -B dev/ci/project_bot.py
+          fi
