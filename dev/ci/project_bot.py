@@ -43,6 +43,20 @@ query($after: String) {
 }
 """ + PULL
 
+PULLS = """
+query($after: String) {
+  repository(owner: "SteelCrab", name: "podbag") {
+    pullRequests(first: 50, after: $after, states: OPEN) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ...Pull
+        closingIssuesReferences(first: 1) { totalCount }
+      }
+    }
+  }
+}
+""" + PULL
+
 COMMENTS = """
 query($id: ID!, $after: String!) {
   node(id: $id) {
@@ -64,7 +78,7 @@ query($after: String) {
       field(name: "Status") {
         ... on ProjectV2SingleSelectField { id options { id name } }
       }
-      items(first: 100, after: $after) {
+      items(first: 100, after: $after, archivedStates: [NOT_ARCHIVED, ARCHIVED]) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id isArchived
@@ -73,14 +87,29 @@ query($after: String) {
           }
           content {
             ... on Issue { id number stateReason repository { nameWithOwner } }
-            ... on PullRequest { ...Pull }
+            ... on PullRequest {
+              id number state repository { nameWithOwner }
+              closingIssuesReferences(first: 1) { totalCount }
+            }
           }
         }
       }
     }
   }
 }
-""" + PULL
+"""
+
+ARCHIVE = """
+mutation($project: ID!, $item: ID!) {
+  archiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } }
+}
+"""
+
+RESTORE = """
+mutation($project: ID!, $item: ID!) {
+  unarchiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } }
+}
+"""
 
 ADD = """
 mutation($project: ID!, $content: ID!) {
@@ -137,17 +166,26 @@ def issue_status(issue):
     return ACTIVE if pulls else TODO
 
 
-def open_issues():
+def open_items(query, connection):
     after = None
-    targets = {}
     while True:
-        issues = graphql(ISSUES, after=after)["repository"]["issues"]
-        for issue in issues["nodes"]:
-            targets[issue["id"]] = (issue["number"], issue_status(issue))
-        page = issues["pageInfo"]
+        items = graphql(query, after=after)["repository"][connection]
+        yield from items["nodes"]
+        page = items["pageInfo"]
         if not page["hasNextPage"]:
-            return targets
+            return
         after = page["endCursor"]
+
+
+def open_issues():
+    return {issue["id"]: (issue["number"], issue_status(issue))
+            for issue in open_items(ISSUES, "issues")}
+
+
+def standalone_pulls():
+    return {pr["id"]: (pr["number"], REVIEW if reviewed(pr) else ACTIVE)
+            for pr in open_items(PULLS, "pullRequests")
+            if not pr["closingIssuesReferences"]["totalCount"]}
 
 
 def read_project():
@@ -169,35 +207,52 @@ def read_project():
 
 def sync(issues, apply):
     targets = issues.copy()
+    targets.update(standalone_pulls())
     project, field, cards = read_project()
     options = {option["name"]: option["id"] for option in field["options"]}
     if not {TODO, ACTIVE, REVIEW, DONE} <= options.keys():
         raise ValueError("Unexpected Podbag Status options")
+
+    archive = []
     for content_id, card in cards.items():
         content = card["content"]
-        if card["isArchived"]:
+        if "closingIssuesReferences" in content:
+            if content["closingIssuesReferences"]["totalCount"] or content["state"] == "CLOSED":
+                targets.pop(content_id, None)
+                if not card["isArchived"]:
+                    archive.append(card)
+            elif content["state"] == "MERGED" and not card["isArchived"]:
+                targets[content_id] = (content["number"], DONE)
+        elif card["isArchived"]:
             targets.pop(content_id, None)
-        elif content.get("stateReason") == "COMPLETED" or content.get("state") == "MERGED":
+        elif content.get("stateReason") == "COMPLETED":
             targets[content_id] = (content["number"], DONE)
-        elif "reviews" in content and content["state"] == "OPEN":
-            targets[content_id] = (content["number"], REVIEW if reviewed(content) else ACTIVE)
 
     changes = 0
     for content_id, (number, status) in targets.items():
         card = cards.get(content_id)
         option = options[status]
-        if card and (card["fieldValueByName"] or {}).get("optionId") == option:
+        restore = card and card["isArchived"]
+        if card and not restore and (card["fieldValueByName"] or {}).get("optionId") == option:
             continue
         changes += 1
-        print(f"#{number} -> {status}")
+        action = "Restore " if restore else "Add " if not card else ""
+        print(f"{action}#{number} -> {status}")
         if not apply:
             continue
         if card:
             item = card["id"]
+            if restore:
+                graphql(RESTORE, project=project, item=item)
         else:
             result = graphql(ADD, project=project, content=content_id)
             item = result["addProjectV2ItemById"]["item"]["id"]
         graphql(UPDATE, project=project, item=item, field=field["id"], option=option)
+    for card in archive:
+        print(f"Archive PR #{card['content']['number']}")
+        changes += 1
+        if apply:
+            graphql(ARCHIVE, project=project, item=card["id"])
     print("Applied" if apply else "Proposed", changes, "card changes")
 
 

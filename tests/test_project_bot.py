@@ -16,6 +16,7 @@ def page(nodes, cursor=None):
 def pull(reviews=0, **fields):
     return {
         "id": "pr", "number": 438, "state": "OPEN",
+        "closingIssuesReferences": {"totalCount": 0},
         "repository": {"nameWithOwner": "SteelCrab/podbag"},
         "reviews": {"totalCount": reviews}, "comments": page([]), **fields,
     }
@@ -74,6 +75,18 @@ class Decisions(unittest.TestCase):
         self.assertEqual(bot.open_issues(), {"issue": (437, bot.TODO), "other": (3, bot.ACTIVE)})
         self.assertEqual(api.call_args, call(bot.ISSUES, after="cursor"))
 
+    @patch.object(bot, "graphql")
+    def test_only_standalone_pulls_across_pages(self, api):
+        linked = pull(id="linked", closingIssuesReferences={"totalCount": 2})
+        api.side_effect = [
+            {"repository": {"pullRequests": page([linked, pull()], "more")}},
+            {"repository": {"pullRequests": page([pull(1, id="other", number=370)])}},
+        ]
+        self.assertEqual(bot.standalone_pulls(), {
+            "pr": (438, bot.ACTIVE), "other": (370, bot.REVIEW),
+        })
+        self.assertEqual(api.call_args, call(bot.PULLS, after="more"))
+
     def test_incomplete_links_fail_before_writes(self):
         item = issue()
         item["closedByPullRequestsReferences"]["pageInfo"]["hasNextPage"] = True
@@ -99,6 +112,9 @@ def update(item, status):
 @patch.object(bot, "graphql")
 class ProjectSync(unittest.TestCase):
     def setUp(self):
+        standalone = patch.object(bot, "standalone_pulls", return_value={})
+        self.pulls = standalone.start()
+        self.addCleanup(standalone.stop)
         output = patch("builtins.print")
         self.output = output.start()
         self.addCleanup(output.stop)
@@ -126,6 +142,7 @@ class ProjectSync(unittest.TestCase):
         ])
 
     def test_existing_pr_card_and_archived_issue(self, api):
+        self.pulls.return_value = {"pr": (438, bot.REVIEW)}
         archived = card(dict(issue(), repository=pull()["repository"]), archived=True)
         api.side_effect = [project([archived, card(pull(1)), {"content": None}]), {}]
         bot.sync({"issue": (437, bot.ACTIVE)}, True)
@@ -134,7 +151,7 @@ class ProjectSync(unittest.TestCase):
     def test_dry_run(self, api):
         api.return_value = project([])
         bot.sync({"issue": (437, bot.ACTIVE)}, False)
-        self.output.assert_any_call("#437 -> " + bot.ACTIVE)
+        self.output.assert_any_call("Add #437 -> " + bot.ACTIVE)
         api.assert_called_once_with(bot.PROJECT, after=None)
 
     def test_unknown_status_stops_writes(self, api):
@@ -155,3 +172,45 @@ class ProjectSync(unittest.TestCase):
         api.side_effect = [project([current]), {}]
         bot.sync({"issue": (437, bot.TODO)}, True)
         self.assertEqual(api.call_args_list[1:], [update("card-issue", bot.TODO)])
+
+    def test_link_archives_duplicate_only_after_issue_is_added(self, api):
+        linked = pull(closingIssuesReferences={"totalCount": 1})
+        api.side_effect = [project([card(linked)]),
+                           {"addProjectV2ItemById": {"item": {"id": "new"}}}, {}, {}]
+        bot.sync({"issue": (437, bot.ACTIVE)}, True)
+        self.assertEqual(api.call_args_list[1:], [
+            call(bot.ADD, project="project", content="issue"), update("new", bot.ACTIVE),
+            call(bot.ARCHIVE, project="project", item="card-pr"),
+        ])
+
+    def test_unlink_restores_existing_card_once(self, api):
+        self.pulls.return_value = {"pr": (438, bot.REVIEW)}
+        api.side_effect = [project([card(pull(), bot.ACTIVE, archived=True)]), {}, {},
+                           project([card(pull(), bot.REVIEW)])]
+        bot.sync({}, True)
+        bot.sync({}, True)
+        self.assertEqual(api.call_args_list, [
+            call(bot.PROJECT, after=None), call(bot.RESTORE, project="project", item="card-pr"),
+            update("card-pr", bot.REVIEW), call(bot.PROJECT, after=None),
+        ])
+
+    def test_standalone_added_and_closed_without_merge_archived(self, api):
+        self.pulls.return_value = {"pr": (438, bot.ACTIVE)}
+        api.side_effect = [project([]), {"addProjectV2ItemById": {"item": {"id": "card-pr"}}},
+                           {}, project([card(pull(state="CLOSED"))]), {}]
+        bot.sync({}, True)
+        self.pulls.return_value = {}
+        bot.sync({}, True)
+        self.assertEqual(api.call_args_list, [
+            call(bot.PROJECT, after=None), call(bot.ADD, project="project", content="pr"),
+            update("card-pr", bot.ACTIVE), call(bot.PROJECT, after=None),
+            call(bot.ARCHIVE, project="project", item="card-pr"),
+        ])
+
+    def test_preview_and_already_archived_duplicates_do_not_write(self, api):
+        linked = pull(closingIssuesReferences={"totalCount": 1})
+        api.side_effect = [project([card(linked)]), project([card(linked, archived=True)])]
+        bot.sync({}, False)
+        self.output.assert_any_call("Archive PR #438")
+        bot.sync({}, True)
+        self.assertEqual(api.call_args_list, [call(bot.PROJECT, after=None)] * 2)

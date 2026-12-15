@@ -4,17 +4,22 @@ The bot maintains [Podbag project 15](https://github.com/users/SteelCrab/project
 It adds open issues and updates existing cards. Each issue has one card even
 when several contributors open competing pull requests.
 
+An open PR without a closing issue link gets its own card, including drafts
+and dependency updates. Linking it to an issue archives the PR card. Removing
+the last link or reopening an unlinked PR restores its card, even if manually
+archived. Closing without merging archives the PR card. No cards are deleted.
+
 | Project status | Rule |
 | --- | --- |
 | 📋 Todo | The issue is open with no open PR linked in this repository. |
-| 🚧 In Progress | At least one linked PR is open, including drafts. |
-| 🔍 In Review | SteelCrab submitted a review or posted a PR comment with a heading of `## Code Review` or `## Verification Required` on any open linked PR. |
+| 🚧 In Progress | An open PR, linked or standalone, is awaiting maintainer feedback. |
+| 🔍 In Review | SteelCrab submitted a review or posted a PR comment with a heading of `## Code Review` or `## Verification Required` on an open linked or standalone PR. |
 | ✅ Done | GitHub closed the issue as completed, or a standalone PR card was merged. |
 
 Use the Development sidebar or a closing keyword to link a PR. A mention
 alone does not create a closing link. A review still counts after a push
 or a request for changes. Closing an unmerged PR removes it from consideration.
-The bot leaves archived cards, unrelated repositories and issues closed as
+The bot leaves archived issue cards, unrelated repositories and issues closed as
 duplicates or not planned alone. It never closes issues or posts comments.
 
 ## Enable
