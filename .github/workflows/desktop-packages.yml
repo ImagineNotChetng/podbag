@@ -47,9 +47,44 @@ jobs:
           path: target/packages/
           if-no-files-found: error
 
-  install:
-    name: Install and launch (${{ matrix.system }}, ${{ matrix.arch }})
+  arch:
+    name: Build Arch package (${{ matrix.arch }})
     needs: build
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            # The official Arch Linux image is x86_64 only. Pin the Arch Linux ARM base.
+            system: &archarm menci/archlinuxarm@sha256:6ed732acbf70715509d57d8e8437ade3b8591052db742230454bed07ea054902
+          - { arch: amd64, runner: ubuntu-24.04, system: 'archlinux:base' }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: podbag-desktop-${{ matrix.arch }}
+          path: dist
+      - name: Package the same Linux binaries with makepkg
+        run: |
+          pacman -Syu --needed --noconfirm base-devel
+          useradd --create-home builder
+          cp desktop/linux/arch/* dist/*.rpm /home/builder/
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/Cargo.toml)
+          cd /home/builder
+          runuser -u builder -- env PODBAG_VERSION="$version" makepkg --nodeps
+      - uses: actions/upload-artifact@v7
+        with:
+          name: podbag-desktop-arch-${{ matrix.arch }}
+          path: /home/builder/*.pkg.tar.zst
+          if-no-files-found: error
+
+  install:
+    name: Install and launch (${{ matrix.name }}, ${{ matrix.arch }})
+    needs: [build, arch]
     strategy:
       fail-fast: false
       matrix:
@@ -58,13 +93,17 @@ jobs:
         include:
           - { system: 'debian:12', name: debian-12 }
           - { system: 'fedora:44', name: fedora-44 }
+          - { system: *archarm, name: archlinux, arch: arm64, artifact: podbag-desktop-arch-arm64 }
+          - { system: 'archlinux:base', name: archlinux, arch: amd64, artifact: podbag-desktop-arch-amd64 }
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.system }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: podbag-desktop-${{ matrix.arch }}
+          name: ${{ matrix.artifact || format('podbag-desktop-{0}', matrix.arch) }}
           path: dist
       # The test tools and Mesa's software drivers (llvmpipe, lavapipe) belong to the test
       # container only: the runner has no GPU.
@@ -75,6 +114,13 @@ jobs:
             apt-get install -y --no-install-recommends ./dist/*.deb
             apt-get install -y --no-install-recommends xvfb xauth xdotool dbus-daemon desktop-file-utils libglib2.0-bin curl \
               imagemagick libegl-mesa0 libgl1-mesa-dri mesa-vulkan-drivers
+          elif command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm
+            pacman -U --noconfirm ./dist/*.pkg.tar.zst
+            version=$(pacman -Q podbag-desktop | cut -d' ' -f2)
+            test "$(/usr/lib/podbag-desktop/podbag --version)" = "podbag ${version%-*}"
+            pacman -S --needed --noconfirm xorg-server-xvfb xorg-xauth xdotool desktop-file-utils \
+              imagemagick mesa vulkan-swrast ttf-dejavu
           else
             dnf install -y ./dist/*.rpm
             dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xdotool dbus-daemon desktop-file-utils util-linux \
@@ -105,6 +151,8 @@ jobs:
           podbag --version
           if command -v apt-get >/dev/null; then
             apt-get purge -y podbag-desktop
+          elif command -v pacman >/dev/null; then
+            pacman -R --noconfirm podbag-desktop
           else
             dnf remove -y podbag-desktop
           fi

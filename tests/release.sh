@@ -43,6 +43,8 @@ put podbag-desktop-amd64 podbag-desktop_9.8.7-1_amd64.deb
 put podbag-desktop-amd64 podbag-desktop-9.8.7-1.x86_64.rpm
 put podbag-desktop-arm64 podbag-desktop_9.8.7-1_arm64.deb
 put podbag-desktop-arm64 podbag-desktop-9.8.7-1.aarch64.rpm
+put podbag-desktop-arch-arm64 podbag-desktop-9.8.7-1-aarch64.pkg.tar.zst
+put podbag-desktop-arch-amd64 podbag-desktop-9.8.7-1-x86_64.pkg.tar.zst
 
 sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.8.7 "$work/out" > "$work/log"
 ls "$work/out" > "$work/names"
@@ -54,6 +56,8 @@ podbag-aarch64-linux-glibc
 podbag-aarch64-linux-musl
 podbag-aarch64-macos
 podbag-aarch64-windows.exe
+podbag-desktop-9.8.7-1-aarch64.pkg.tar.zst
+podbag-desktop-9.8.7-1-x86_64.pkg.tar.zst
 podbag-desktop-9.8.7-1.aarch64.rpm
 podbag-desktop-9.8.7-1.x86_64.rpm
 podbag-desktop-aarch64-macos.dmg
@@ -77,7 +81,7 @@ for arch in x86_64 aarch64; do
 done
 echo 'PASS  Publish both Linux C libraries and retain the existing musl filenames'
 
-[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 18 ]
+[ "$(wc -l < "$work/out/SHA256SUMS")" -eq 20 ]
 if command -v sha256sum > /dev/null 2>&1; then
   (cd "$work/out" && sha256sum -c --quiet SHA256SUMS)
 else
@@ -91,6 +95,12 @@ echo 'PASS  Refuse to mix files into a folder that is not empty'
 expect_failure "podbag-desktop_9.9.9-*_amd64.deb, found 0" \
   sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.9.9 "$work/out2"
 echo 'PASS  Refuse Linux packages of another version'
+
+mv "$artifacts/podbag-desktop-arch-arm64" "$work/arch"
+expect_failure "podbag-desktop-9.8.7-*-aarch64.pkg.tar.zst, found 0" \
+  sh "$repo/dev/ci/release-files.sh" "$artifacts" 9.8.7 "$work/out-no-arch"
+mv "$work/arch" "$artifacts/podbag-desktop-arch-arm64"
+echo 'PASS  Require the Arch Linux ARM package'
 
 mv "$artifacts/podbag-aarch64-android" "$work/android"
 expect_failure "artifact podbag-aarch64-android: want one file like podbag, found 0" \

@@ -54,7 +54,7 @@ Linux와 macOS에서 컨테이너, 이미지, 볼륨, 네트워크를 관리합�
 
 [최신 릴리스](https://github.com/SteelCrab/podbag/releases/latest)에서 시스템에 맞는 패키지를 받습니다.
 
-- **Linux(x86_64, arm64).** Debian과 Ubuntu에서는 `.deb`를 설치합니다. Fedora에서는 `.rpm`을 설치합니다. 패키지에 엔진이 포함됩니다.
+- **Linux(x86_64, arm64).** Debian과 Ubuntu에서는 `.deb`를 설치합니다. Fedora에서는 `.rpm`을, Arch Linux와 Arch Linux ARM에서는 [`.pkg.tar.zst`](docs/build.md#install-a-package)를 설치합니다. 패키지에 엔진이 포함됩니다.
 - **macOS(Apple Silicon).** `podbag-desktop-aarch64-macos.dmg` 파일을 엽니다. `podbag`을 응용 프로그램 폴더로 끌어다 놓은 다음 응용 프로그램 폴더에서 엽니다. 처음 열 때는 한 번 허용해야 합니다: [macOS에서 처음 열기](#macos에서-처음-열기).
 - **Windows(x86_64, ARM64, 실험 단계).** CPU에 맞는 `.msi`를 실행합니다. 릴리스에 MSI가 없으면 성공한 [CI 실행](https://github.com/SteelCrab/podbag/actions/workflows/ci.yml?query=branch%3Amain)에서 받습니다. 컨테이너를 실행하려면 WSL 2를 활성화합니다.
 

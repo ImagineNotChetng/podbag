@@ -1,0 +1,18 @@
+pkgname=podbag-desktop
+pkgver=${PODBAG_VERSION:?Set PODBAG_VERSION to the desktop release version}
+pkgrel=1
+pkgdesc='Manage containers, images, volumes and networks with Podbag Desktop'
+arch=(aarch64 x86_64)
+url='https://podbag.dev'
+license=(Apache-2.0)
+depends=(glibc gtk3 libayatana-appindicator libxkbcommon libxkbcommon-x11
+         libx11 libxcb libxcursor libxi wayland libglvnd shadow passt)
+optdepends=('mesa: software rendering' 'vulkan-icd-loader: Vulkan rendering')
+options=(!strip !debug)
+install=podbag-desktop.install
+PKGEXT='.pkg.tar.zst'
+
+package() {
+    # The local nFPM build already staged the Linux files, including the CLI and Kind.
+    bsdtar -xf "$startdir/$pkgname-$pkgver-1.$CARCH.rpm" -C "$pkgdir" ./usr
+}

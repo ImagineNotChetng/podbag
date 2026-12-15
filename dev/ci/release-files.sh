@@ -49,6 +49,9 @@ take podbag-desktop-amd64 "podbag-desktop-$v-*.x86_64.rpm"
 take podbag-desktop-arm64 "podbag-desktop_$v-*_arm64.deb"
 take podbag-desktop-arm64 "podbag-desktop-$v-*.aarch64.rpm"
 
+take podbag-desktop-arch-arm64 "podbag-desktop-$v-*-aarch64.pkg.tar.zst"
+take podbag-desktop-arch-amd64 "podbag-desktop-$v-*-x86_64.pkg.tar.zst"
+
 cd "$out"
 set -- *
 if command -v sha256sum > /dev/null 2>&1; then

@@ -121,7 +121,8 @@ The packages, one script each ([docs/build.md](docs/build.md) has the details):
 - Windows: `desktop/windows/build-msi.ps1` makes the MSI with WiX, and
   `desktop/windows/test-installed.ps1` installs, opens and removes it (CI runs it on a
   fresh install and on an upgrade from 0.3.2).
-- Linux: `desktop/linux/package.sh` makes the `.deb` and the `.rpm` with nFPM;
+- Linux: `desktop/linux/package.sh` makes the `.deb` and the `.rpm` with nFPM.
+  [Build the Arch package](docs/build.md#build-the-arch-package) from the same RPM with `makepkg`.
   `desktop/linux/test-installed.sh` opens the installed app under Xvfb.
 
 ### End-to-end tests
