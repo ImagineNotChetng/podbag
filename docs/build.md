@@ -64,17 +64,18 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unkn
   [Linux desktop packages](https://github.com/SteelCrab/podbag/actions/workflows/desktop-packages.yml)
   and extract the ZIP. Choose `podbag-desktop-arch-arm64` or `podbag-desktop-arch-amd64`
   for Arch, or `podbag-desktop-arm64` or `podbag-desktop-amd64` for Debian and Fedora.
+- On Arch, replace `0.6.1-1` in the example below with the version and package
+  release from the downloaded filename. For upgrades, specify only the new file.
 
 ```sh
 sudo apt install ./podbag-desktop_*.deb     # Debian 12 or compatible Ubuntu
 sudo dnf install ./podbag-desktop-*.rpm     # Fedora 44
-sudo pacman -U ./podbag-desktop-*-"$(uname -m)".pkg.tar.zst  # Arch Linux ARM or Arch Linux
+sudo pacman -U ./podbag-desktop-0.6.1-1-"$(uname -m)".pkg.tar.zst  # Arch Linux ARM or Arch Linux
 ```
 
 - Open **Podbag Desktop** from the applications menu.
 - The package includes the engine that the GUI uses.
 - On Arch, check the bundled version with `/usr/lib/podbag-desktop/podbag --version`.
-  To upgrade, install the new package with the same `pacman -U` command.
 - Remove it with `sudo pacman -R podbag-desktop`, `sudo apt purge podbag-desktop`
   or `sudo dnf remove podbag-desktop`.
   This also removes the `/usr/local/bin/podbag` link that the app made.
