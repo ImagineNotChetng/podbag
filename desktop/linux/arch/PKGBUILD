@@ -15,4 +15,8 @@ PKGEXT='.pkg.tar.zst'
 package() {
     # The local nFPM build already staged the Linux files, including the CLI and Kind.
     bsdtar -xf "$startdir/$pkgname-$pkgver-1.$CARCH.rpm" -C "$pkgdir" ./usr
+
+    # The Arch base image excludes /usr/share/doc from package installation.
+    install -d "$pkgdir/usr/share/licenses"
+    mv "$pkgdir/usr/share/doc/$pkgname" "$pkgdir/usr/share/licenses/"
 }

@@ -91,6 +91,8 @@ jobs:
   install:
     name: Install and launch (${{ matrix.name }}, ${{ matrix.arch }})
     needs: [build, arch]
+    env:
+      LICENSE_DIR: /usr/share/${{ matrix.name == 'archlinux' && 'licenses' || 'doc' }}/podbag-desktop
     strategy:
       fail-fast: false
       matrix:
@@ -136,7 +138,8 @@ jobs:
       - name: Check the bundled Kind
         run: |
           /usr/lib/podbag-desktop/podbag-kind version | grep -F "kind $(cat desktop/kind/version) "
-          test -f /usr/share/doc/podbag-desktop/kind-LICENSE
+          test -s "$LICENSE_DIR/LICENSE"
+          test -s "$LICENSE_DIR/kind-LICENSE"
       - name: Open the installed application
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -167,5 +170,6 @@ jobs:
           test ! -e /usr/bin/podbag-desktop
           test ! -e /usr/lib/podbag-desktop/podbag
           test ! -e /usr/lib/podbag-desktop/podbag-kind
-          test ! -e /usr/share/doc/podbag-desktop/kind-LICENSE
+          test ! -e "$LICENSE_DIR/LICENSE"
+          test ! -e "$LICENSE_DIR/kind-LICENSE"
           test ! -e /usr/share/applications/podbag-desktop.desktop
