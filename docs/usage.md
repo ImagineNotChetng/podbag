@@ -2124,7 +2124,8 @@ in each Desktop session.
       writable (`/Applications` is, for an administrator). A running VM keeps the old
       engine until it restarts or powers off when idle.
     - Linux: `pkexec apt-get install` (.deb) or `pkexec dnf install` (.rpm). The system
-      asks for the administrator password.
+      asks for the administrator password. On Arch, [install the new package](build.md#install-a-package)
+      manually with `pacman -U`.
     - Windows: the app ends, `msiexec` installs the .msi, and the new app starts.
   - An app built from source cannot update itself. Update podbag then updates the podbag
     it uses, and Open releases opens the release page.
@@ -2226,7 +2227,7 @@ cargo test -p podbag-ui -p podbag-desktop-core -p podbag-desktop --all-features
   3. `PATH`, then `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin`, `/opt/homebrew/bin`
      and `/usr/bin`.
 - Each release has packages: a `.zip` with `podbag.app` for macOS, an `.msi` for
-  Windows, and a `.deb` and an `.rpm` for Linux. See [Install](../README.md#install).
+  Windows, and `.deb`, `.rpm` and `.pkg.tar.zst` packages for Linux. See [Install](../README.md#install).
 
 #### Its name: podbag
 

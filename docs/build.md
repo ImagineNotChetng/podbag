@@ -56,20 +56,28 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unkn
 
 #### Install a package
 
-- Each release has a `.deb` and an `.rpm` for amd64 and arm64:
-  [latest release](https://github.com/SteelCrab/podbag/releases/latest).
-- A build of `main` is the `podbag-desktop-amd64` or `podbag-desktop-arm64` artifact of
-  [Linux desktop packages](https://github.com/SteelCrab/podbag/actions/workflows/desktop-packages.yml).
-  Extract the ZIP first.
+- Download the package for your system and `SHA256SUMS` from the
+  [release](https://github.com/SteelCrab/podbag/releases/latest). On Arch Linux ARM
+  choose `aarch64`. On Arch Linux choose `x86_64`. Check the file with
+  `sha256sum --check --ignore-missing SHA256SUMS` in the download directory.
+- For a build of `main`, download an artifact from
+  [Linux desktop packages](https://github.com/SteelCrab/podbag/actions/workflows/desktop-packages.yml)
+  and extract the ZIP. Choose `podbag-desktop-arch-arm64` or `podbag-desktop-arch-amd64`
+  for Arch, or `podbag-desktop-arm64` or `podbag-desktop-amd64` for Debian and Fedora.
+- On Arch, replace `0.6.1-1` in the example below with the version and package
+  release from the downloaded filename. For upgrades, specify only the new file.
 
 ```sh
 sudo apt install ./podbag-desktop_*.deb     # Debian 12 or compatible Ubuntu
 sudo dnf install ./podbag-desktop-*.rpm     # Fedora 44
+sudo pacman -U ./podbag-desktop-0.6.1-1-"$(uname -m)".pkg.tar.zst  # Arch Linux ARM or Arch Linux
 ```
 
 - Open **Podbag Desktop** from the applications menu.
 - The package includes the engine that the GUI uses.
-- Remove it with `sudo apt purge podbag-desktop` or `sudo dnf remove podbag-desktop`.
+- On Arch, check the bundled version with `/usr/lib/podbag-desktop/podbag --version`.
+- Remove it with `sudo pacman -R podbag-desktop`, `sudo apt purge podbag-desktop`
+  or `sudo dnf remove podbag-desktop`.
   This also removes the `/usr/local/bin/podbag` link that the app made.
 
 #### Build the packages
@@ -81,6 +89,25 @@ sudo dnf install ./podbag-desktop-*.rpm     # Fedora 44
 - The app links GTK 3. When it starts, it loads libayatana-appindicator, xkbcommon, the
   X11 or Wayland client libraries, and EGL or Vulkan. The packages depend on them.
   A GPU driver draws the window: Mesa, or the driver of the GPU's vendor.
+
+#### Build the Arch package
+
+Use an Arch host with `base-devel` on the target architecture. The PKGBUILD takes
+the files from the matching local nFPM RPM so all three packages ship the same
+binaries, launcher, icons and completions. It does not run RPM scripts.
+From the repo root, with the RPM in `target/packages/`, run as a regular user:
+
+```sh
+work=$(mktemp -d)
+cp desktop/linux/arch/* target/packages/*."$(uname -m)".rpm "$work/"
+export PODBAG_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/Cargo.toml)
+cd "$work"
+makepkg --nodeps
+```
+
+The `.pkg.tar.zst` is in `$work`. The build skips runtime dependency checks.
+CI installs the package and its dependencies with `pacman -U` in a fresh Arch
+container and opens the installed desktop entry under Xvfb.
 
 ## Android
 

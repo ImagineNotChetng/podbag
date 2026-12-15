@@ -1,0 +1,6 @@
+pre_remove() {
+    local cli=/usr/local/bin/podbag
+    if [[ $(readlink "$cli") == /usr/lib/podbag-desktop/podbag ]]; then
+        rm -f "$cli"
+    fi
+}
