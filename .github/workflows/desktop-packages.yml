@@ -51,6 +51,7 @@ jobs:
     name: Build Arch package (${{ matrix.arch }})
     needs: build
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: arm64
@@ -68,6 +69,11 @@ jobs:
         with:
           name: podbag-desktop-${{ matrix.arch }}
           path: dist
+      # The ARM runner blocks Landlock. Keep the alpm download user and syscall filter.
+      - &archarm-pacman
+        name: Configure pacman for the Arch Linux ARM container
+        if: matrix.arch == 'arm64' && startsWith(matrix.system, 'menci/archlinuxarm')
+        run: sed -i 's/^#DisableSandboxFilesystem$/DisableSandboxFilesystem/' /etc/pacman.conf
       - name: Package the same Linux binaries with makepkg
         run: |
           pacman -Syu --needed --noconfirm base-devel
@@ -105,6 +111,7 @@ jobs:
         with:
           name: ${{ matrix.artifact || format('podbag-desktop-{0}', matrix.arch) }}
           path: dist
+      - *archarm-pacman
       # The test tools and Mesa's software drivers (llvmpipe, lavapipe) belong to the test
       # container only: the runner has no GPU.
       - name: Install package and display tools
