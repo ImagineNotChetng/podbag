@@ -28,9 +28,29 @@ impl Drop for Serve {
     }
 }
 
+/// Default crictl client timeout for regular CRI operations.
+const CRICTL_TIMEOUT: &str = "60s";
+
+/// Server-side checkpoint timeout sent in `CheckpointContainerRequest.timeout`.
+/// Matches podbag's default CRIU dump limit (120s), giving a 150s server watchdog
+/// (`120s + 30s` margin).
+const CHECKPOINT_SERVER_TIMEOUT_SECS: i64 = 120;
+
+/// Client-side deadline waiting on `RuntimeService/CheckpointContainer`: 30s longer
+/// than the server watchdog (`150s`), decoupled from `CheckpointContainerRequest.timeout`
+/// so the server finishes or returns its own `DeadlineExceeded` error with CRIU diagnostics.
+const CHECKPOINT_CLIENT_TIMEOUT: Duration = Duration::from_secs(180);
+
 fn crictl(socket: &str, args: &[&str]) -> Output {
     Command::new("sudo")
-        .args(["-n", "crictl", "--config", "/dev/null", "--timeout", "60s"])
+        .args([
+            "-n",
+            "crictl",
+            "--config",
+            "/dev/null",
+            "--timeout",
+            CRICTL_TIMEOUT,
+        ])
         .arg(format!("--runtime-endpoint=unix://{socket}"))
         .arg(format!("--image-endpoint=unix://{socket}"))
         .args(args)
@@ -611,48 +631,211 @@ fn crictl_attaches_to_a_terminal() {
     drop(setup);
 }
 
-/// A Bidirectional mount sends the container's mounts to the host and to a HostToContainer
-/// reader of the same path; a source that is not shared is refused at start.
-/// A unary CRI call on `socket` (gRPC over HTTP/2): the reply message. The socket is made
-/// reachable for the test user first.
-fn cri_call(socket: &str, method: &str, request: &impl prost::Message) -> Vec<u8> {
+/// Percent-decode a gRPC `grpc-message` header/trailer value so CRIU
+/// diagnostics (newlines, `%`, UTF-8) remain readable.
+fn percent_decode_grpc_message(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn chmod_cri_socket(socket: &str) -> Result<(), String> {
     let opened = Command::new("sudo")
         .args(["-n", "chmod", "0666", socket])
         .status()
-        .unwrap();
-    assert!(opened.success());
-    let message = request.encode_to_vec();
-    let mut body = vec![0u8];
-    body.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    body.extend_from_slice(&message);
+        .map_err(|err| format!("chmod {socket} failed: {err}"))?;
+    if !opened.success() {
+        return Err(format!("chmod {socket} exited with {opened}"));
+    }
+    Ok(())
+}
+
+/// Shared unary CRI gRPC transport over HTTP/2 on a Unix socket.
+///
+/// Reuses `podbag::cri::grpc::{frame, message}`, validates HTTP 200, requires
+/// an explicit `grpc-status: 0` (percent-decoding `grpc-message` on failure),
+/// and enforces an optional client deadline via `tokio::time::timeout` so an
+/// elapsed deadline cancels and drops the HTTP/2 connection cleanly.
+fn cri_call_unix(
+    socket: &str,
+    method: &str,
+    request: &impl prost::Message,
+    client_timeout: Option<Duration>,
+) -> Result<Vec<u8>, String> {
+    let body = podbag::cri::grpc::frame(&request.encode_to_vec());
     let path = format!("http://localhost/runtime.v1.{method}");
+    let socket = socket.to_string();
+    let method_name = method.to_string();
+    let timeout_method = method_name.clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
-    let reply = runtime.block_on(async move {
-        let io = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let (client, connection) = h2::client::handshake(io).await.unwrap();
-        tokio::spawn(connection);
-        let mut client = client.ready().await.unwrap();
-        let call = http::Request::post(path)
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .unwrap();
-        let (response, mut send) = client.send_request(call, false).unwrap();
-        send.send_data(bytes::Bytes::from(body), true).unwrap();
-        let mut body = response.await.unwrap().into_body();
-        let mut reply = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            let _ = body.flow_control().release_capacity(chunk.len());
-            reply.extend_from_slice(&chunk);
+        .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
+
+    runtime.block_on(async move {
+        let rpc = async move {
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+
+            let io = tokio::net::UnixStream::connect(&socket)
+                .await
+                .map_err(|err| format!("connect {socket}: {err}"))?;
+            let (client, connection) = h2::client::handshake(io)
+                .await
+                .map_err(|err| format!("h2 handshake: {err}"))?;
+            let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let mut client = client
+                .ready()
+                .await
+                .map_err(|err| format!("h2 ready: {err}"))?;
+            let call = http::Request::post(path)
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(())
+                .map_err(|err| format!("build request: {err}"))?;
+            let (response, mut send) = client
+                .send_request(call, false)
+                .map_err(|err| format!("send request: {err}"))?;
+            send.send_data(bytes::Bytes::from(body), true)
+                .map_err(|err| format!("send data: {err}"))?;
+            let resp = response
+                .await
+                .map_err(|err| format!("await response: {err}"))?;
+            let http_status = resp.status();
+            let mut grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let mut grpc_message = resp
+                .headers()
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .map(percent_decode_grpc_message);
+            if http_status != http::StatusCode::OK {
+                let detail = match (grpc_status.as_deref(), grpc_message.as_deref()) {
+                    (Some(code), Some(msg)) if !msg.is_empty() => {
+                        format!(" (gRPC status {code}: {msg})")
+                    }
+                    (Some(code), _) => format!(" (gRPC status {code})"),
+                    (None, Some(msg)) if !msg.is_empty() => format!(": {msg}"),
+                    _ => String::new(),
+                };
+                return Err(format!("HTTP {http_status} for {method_name}{detail}"));
+            }
+            let mut resp_body = resp.into_body();
+            let mut reply = Vec::new();
+            while let Some(chunk) = resp_body.data().await {
+                let chunk = chunk.map_err(|err| format!("read response body: {err}"))?;
+                let _ = resp_body.flow_control().release_capacity(chunk.len());
+                reply.extend_from_slice(&chunk);
+            }
+            if let Some(trailers) = resp_body
+                .trailers()
+                .await
+                .map_err(|err| format!("read trailers: {err}"))?
+            {
+                if let Some(v) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
+                    grpc_status = Some(v.to_string());
+                }
+                if let Some(v) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                    grpc_message = Some(percent_decode_grpc_message(v));
+                }
+            }
+            match grpc_status.as_deref() {
+                Some("0") => {
+                    let payload = podbag::cri::grpc::message(&reply).map_err(|status| {
+                        format!(
+                            "invalid gRPC response message for {method_name}: {}",
+                            status.message
+                        )
+                    })?;
+                    Ok(payload.to_vec())
+                }
+                Some(code) => Err(format!(
+                    "gRPC status {code}: {}",
+                    grpc_message.unwrap_or_default()
+                )),
+                None => Err(format!("missing grpc-status for {method_name}")),
+            }
+        };
+
+        match client_timeout {
+            Some(limit) => tokio::time::timeout(limit, rpc).await.map_err(|_| {
+                format!("client deadline ({limit:?}) exceeded for {timeout_method}")
+            })?,
+            None => rpc.await,
         }
-        reply
-    });
-    assert!(reply.len() >= 5, "no reply to {method}");
-    reply[5..].to_vec()
+    })
+}
+
+/// A unary CRI call on `socket` (gRPC over HTTP/2): the reply message. The socket is made
+/// reachable for the test user first.
+fn cri_call(socket: &str, method: &str, request: &impl prost::Message) -> Vec<u8> {
+    chmod_cri_socket(socket).unwrap();
+    cri_call_unix(socket, method, request, None)
+        .unwrap_or_else(|err| panic!("CRI call {method} failed: {err}"))
+}
+
+/// Send `RuntimeService/CheckpointContainer` directly over gRPC with independent
+/// server (`timeout_secs`) and client (`client_timeout`) deadlines. `crictl --timeout`
+/// forwards the same value into `CheckpointContainerRequest.timeout`, which would extend
+/// the server watchdog beyond the client deadline; calling the CRI RPC directly keeps the
+/// two deadlines separate.
+fn cri_checkpoint(
+    socket: &str,
+    ctr: &str,
+    location: &str,
+    server_timeout_secs: i64,
+    client_timeout: Duration,
+) -> Result<(), String> {
+    use prost::Message;
+    chmod_cri_socket(socket)?;
+    let request = podbag::cri::pb::CheckpointContainerRequest {
+        container_id: ctr.to_string(),
+        location: location.to_string(),
+        timeout: server_timeout_secs,
+    };
+    let payload = cri_call_unix(
+        socket,
+        "RuntimeService/CheckpointContainer",
+        &request,
+        Some(client_timeout),
+    )
+    .map_err(|err| {
+        if err.starts_with("client deadline") {
+            format!("{err} while waiting on server (server timeout {server_timeout_secs}s)")
+        } else {
+            err
+        }
+    })?;
+    podbag::cri::pb::CheckpointContainerResponse::decode(&payload[..])
+        .map_err(|err| format!("decode CheckpointContainerResponse: {err}"))?;
+    Ok(())
 }
 
 /// The streaming URL for an exec in `ctr`: crictl dials its URLs at once, so the WebSocket
@@ -2786,6 +2969,96 @@ fn tar_file(tar: &[u8], name: &str) -> Vec<u8> {
     panic!("{name} is not in the archive: {:?}", tar_names(tar));
 }
 
+/// The CRIU dump log of a checkpoint archive (the `dump.log` tar entry).
+fn dump_log_of(tar: &[u8]) -> Vec<u8> {
+    tar_file(tar, "dump.log")
+}
+
+/// The dump log a failed checkpoint left staged (`<data>/containers/<ctr>/checkpoint.work/dump.log`),
+/// read as root and bounded to its last 20 lines. Best-effort: the server captures the
+/// log into its error before cleanup removes the staging directory, so by the time the
+/// test sees the failure the file is usually already gone and its excerpt in `stderr`
+/// (below) is the preserved copy.
+fn staged_dump_log(setup: &Setup, ctr: &str) -> String {
+    let path = setup
+        .sb
+        .data()
+        .join("containers")
+        .join(ctr)
+        .join("checkpoint.work")
+        .join("dump.log");
+    // Bound the bytes read from disk before collecting stdout in memory.
+    let out = Command::new("sudo")
+        .args(["-n", "tail", "-c", "65536"])
+        .arg(&path)
+        .output();
+    format_staged_dump_log(out)
+}
+
+fn format_staged_dump_log(out: std::io::Result<std::process::Output>) -> String {
+    match out {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let excerpt = podbag::checkpoint::criu::log_excerpt(&text);
+            if excerpt.is_empty() {
+                "(staged dump.log is empty)".to_string()
+            } else {
+                excerpt
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.contains("No such file or directory") {
+                "(staged dump.log unavailable: removed with the staging directory; \
+                 see the dump log excerpt in the RPC error above)"
+                    .to_string()
+            } else if err.is_empty() {
+                format!("(could not read staged dump.log: exit {})", out.status)
+            } else {
+                format!(
+                    "(could not read staged dump.log: exit {}; stderr: {err})",
+                    out.status
+                )
+            }
+        }
+        Err(err) => format!("(could not read staged dump.log: failed to run sudo tail: {err})"),
+    }
+}
+
+/// Phase durations captured around a checkpoint test so timeouts can be
+/// attributed to container start, readiness wait, or the checkpoint command itself.
+#[derive(Clone, Copy, Debug)]
+struct PhaseTimings {
+    start_elapsed: Option<Duration>,
+    ready_elapsed: Option<Duration>,
+    checkpoint_elapsed: Duration,
+}
+
+/// Report a failed checkpoint command with attempt number (when repeated),
+/// separate phase durations, exit status, stdout/stderr, and any staged CRIU dump log.
+fn checkpoint_failure(
+    setup: &Setup,
+    ctr: &str,
+    attempt: Option<(usize, usize)>,
+    timings: PhaseTimings,
+    rpc_error: &str,
+) -> ! {
+    let attempt_label = match attempt {
+        Some((n, total)) => format!(" on attempt {n}/{total}"),
+        None => String::new(),
+    };
+    panic!(
+        "checkpoint failed{attempt_label} \
+         (start={:?}, ready={:?}, checkpoint={:?}):\n\
+         error: {rpc_error}\ndump log:\n{}",
+        timings.start_elapsed,
+        timings.ready_elapsed,
+        timings.checkpoint_elapsed,
+        staged_dump_log(setup, ctr)
+    )
+}
+
 /// The lines of a container's log (crictl logs).
 fn log_lines(socket: &str, ctr: &str) -> Vec<String> {
     stdout(&crictl(socket, &["logs", ctr]))
@@ -2825,10 +3098,13 @@ struct Counter {
     pod_json: PathBuf,
     ctr: String,
     archive: PathBuf,
+    timings: PhaseTimings,
 }
 
 // A checkpoint can freeze the shell at any instruction. Publish each whole count
 // before logging it so the archive and a live reader always see a number.
+// The counter's children are short-lived (sleep 0.1), so the checkpoint tests
+// of it also cover short-lived children.
 const COUNTER: &str = "rm /etc/motd; echo kept > /root/note; i=0; while :; do \
     echo $i > /tmp/count.next && mv /tmp/count.next /tmp/count || exit 1; \
     echo $i; i=$((i+1)); sleep 0.1; done";
@@ -2851,9 +3127,13 @@ fn counter_config(
     config
 }
 
-/// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`. A restore trusts only archives of
-/// root's; they are kept in a folder of root's too.
-fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> PathBuf {
+/// Checkpoint `ctr` to `<dir>/checkpoints/<name>.tar`, returning the archive path
+/// and the duration of the `CheckpointContainer` RPC alone (excluding directory setup).
+fn checkpoint(
+    setup: &Setup,
+    ctr: &str,
+    name: &str,
+) -> Result<(PathBuf, Duration), (String, Duration)> {
     let folder = setup.dir.join("checkpoints");
     let made = Command::new("sudo")
         .args(["-n", "install", "-d", "-m", "0755"])
@@ -2862,26 +3142,82 @@ fn checkpoint(setup: &Setup, ctr: &str, name: &str) -> PathBuf {
         .unwrap();
     assert!(made.success());
     let archive = folder.join(format!("{name}.tar"));
-    let export = format!("--export={}", archive.display());
-    ok(&crictl(&setup.serve.socket, &["checkpoint", &export, ctr]));
-    archive
+    let started = Instant::now();
+    let res = cri_checkpoint(
+        &setup.serve.socket,
+        ctr,
+        &archive.display().to_string(),
+        CHECKPOINT_SERVER_TIMEOUT_SECS,
+        CHECKPOINT_CLIENT_TIMEOUT,
+    );
+    let elapsed = started.elapsed();
+    match res {
+        Ok(()) => Ok((archive, elapsed)),
+        Err(err) => Err((err, elapsed)),
+    }
 }
 
+/// Number of consecutive runs for checkpoint stability checks.
+const CHECKPOINT_REPEATS: usize = 2;
+
 /// A counter (with `extra` settings) in a new pod `pod`, checkpointed while it counts.
-fn checkpointed_counter(setup: &Setup, pod: &str, extra: serde_json::Value) -> Counter {
+fn checkpointed_counter(
+    setup: &Setup,
+    pod: &str,
+    extra: serde_json::Value,
+    attempt: Option<(usize, usize)>,
+) -> Counter {
     let socket = &setup.serve.socket;
     std::fs::create_dir_all(setup.dir.join("data")).unwrap();
     let (pod_id, pod_json) = run_pod(setup, pod);
     let config = counter_config(&setup.image, &setup.dir, extra);
     let ctr = ok(&create(setup, &pod_id, &pod_json, config));
-    ok(&crictl(socket, &["start", &ctr]));
+
+    let start_started = Instant::now();
+    let start_out = crictl(socket, &["start", &ctr]);
+    let start_elapsed = start_started.elapsed();
+    if !start_out.status.success() {
+        panic!(
+            "container start failed after {start_elapsed:?} (attempt={attempt:?}, exit={}):\n\
+             stdout: {}\nstderr: {}\n",
+            start_out.status,
+            stdout(&start_out),
+            stderr(&start_out),
+        );
+    }
+
+    let ready_started = Instant::now();
     log_grows_past(socket, &ctr, 10);
-    let archive = checkpoint(setup, &ctr, pod);
+    let ready_elapsed = ready_started.elapsed();
+
+    let (archive, checkpoint_elapsed) = match checkpoint(setup, &ctr, pod) {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            setup,
+            &ctr,
+            attempt,
+            PhaseTimings {
+                start_elapsed: Some(start_elapsed),
+                ready_elapsed: Some(ready_elapsed),
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
+    };
+    let timings = PhaseTimings {
+        start_elapsed: Some(start_elapsed),
+        ready_elapsed: Some(ready_elapsed),
+        checkpoint_elapsed,
+    };
+    eprintln!(
+        "checkpointed_counter[{pod}] attempt={attempt:?}: start={start_elapsed:?} ready={ready_elapsed:?} checkpoint={checkpoint_elapsed:?}"
+    );
     Counter {
         pod: pod_id,
         pod_json,
         ctr,
         archive,
+        timings,
     }
 }
 
@@ -2899,8 +3235,38 @@ fn checkpointed_sleeper(setup: &Setup) -> PathBuf {
         "mounts": [{"container_path": "/data", "host_path": data}]
     });
     let ctr = ok(&create(setup, &pod, &pod_json, config));
-    ok(&crictl(&setup.serve.socket, &["start", &ctr]));
-    checkpoint(setup, &ctr, "source")
+
+    let start_started = Instant::now();
+    let start_out = crictl(&setup.serve.socket, &["start", &ctr]);
+    let start_elapsed = start_started.elapsed();
+    if !start_out.status.success() {
+        panic!(
+            "container start failed after {start_elapsed:?} (exit={}):\n\
+             stdout: {}\nstderr: {}\n",
+            start_out.status,
+            stdout(&start_out),
+            stderr(&start_out),
+        );
+    }
+
+    let (archive, checkpoint_elapsed) = match checkpoint(setup, &ctr, "source") {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            setup,
+            &ctr,
+            None,
+            PhaseTimings {
+                start_elapsed: Some(start_elapsed),
+                ready_elapsed: None,
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
+    };
+    eprintln!(
+        "checkpointed_sleeper[source]: start={start_elapsed:?} checkpoint={checkpoint_elapsed:?}"
+    );
+    archive
 }
 
 /// The configuration of a counter restored from `archive`, with these mounts.
@@ -2918,8 +3284,18 @@ fn crictl_checkpoints_a_running_container() {
     if !ready() || !criu_found() {
         return;
     }
+    for attempt in 1..=CHECKPOINT_REPEATS {
+        crictl_checkpoints_a_running_container_run(attempt, CHECKPOINT_REPEATS);
+    }
+}
+
+/// The body of [`crictl_checkpoints_a_running_container`], for each repeat: a
+/// running counter checkpointed to an archive, with its live state and
+/// security assertions.
+fn crictl_checkpoints_a_running_container_run(attempt: usize, total: usize) {
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}), Some((attempt, total)));
+    let _ = c.timings;
     let socket = setup.serve.socket.clone();
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&c.archive).unwrap().permissions().mode();
@@ -2938,6 +3314,10 @@ fn crictl_checkpoints_a_running_container() {
     ] {
         assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
     }
+    // The CRIU dump log of a successful checkpoint. (On failure the log is
+    // captured into the error report instead: see `checkpoint_failure`.)
+    let dump_log = dump_log_of(&tar);
+    assert!(!dump_log.is_empty(), "the CRIU dump log is empty");
     let config: serde_json::Value = serde_json::from_slice(&tar_file(&tar, "config.dump")).unwrap();
     assert_eq!(config["id"], c.ctr.as_str());
     assert_eq!(config["runtime"], "podbag");
@@ -3021,7 +3401,7 @@ fn crictl_restores_a_checkpoint_into_a_new_pod() {
         return;
     }
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({}));
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({}), None);
     let socket = setup.serve.socket.clone();
     let sum = sha256_as_root(&c.archive);
     let tar = read_as_root(&c.archive);
@@ -3130,7 +3510,7 @@ fn crictl_restores_a_container_with_a_terminal() {
         return;
     }
     let setup = start();
-    let c = checkpointed_counter(&setup, "t", serde_json::json!({"tty": true}));
+    let c = checkpointed_counter(&setup, "t", serde_json::json!({"tty": true}), None);
     let socket = setup.serve.socket.clone();
     let tar = read_as_root(&c.archive);
     let at: i64 = String::from_utf8(tar_file(&tar_file(&tar, "rootfs-diff.tar"), "tmp/count"))
@@ -3194,7 +3574,21 @@ fn crictl_attaches_to_a_restored_terminal() {
     child.kill().unwrap();
     let _ = child.wait();
     drop(term);
-    let archive = checkpoint(&setup, &ctr, "term");
+    let (archive, checkpoint_elapsed) = match checkpoint(&setup, &ctr, "term") {
+        Ok(res) => res,
+        Err((out, checkpoint_elapsed)) => checkpoint_failure(
+            &setup,
+            &ctr,
+            None,
+            PhaseTimings {
+                start_elapsed: None,
+                ready_elapsed: None,
+                checkpoint_elapsed,
+            },
+            &out,
+        ),
+    };
+    eprintln!("checkpointed_terminal[term]: checkpoint={checkpoint_elapsed:?}");
 
     let (pod2, pod2_json) = run_pod(&setup, "t2");
     let restored = ok(&create(
@@ -3258,6 +3652,16 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
     if !ready() || !criu_found() {
         return;
     }
+    for attempt in 1..=CHECKPOINT_REPEATS {
+        crictl_restores_the_security_profiles_of_a_checkpoint_run(attempt, CHECKPOINT_REPEATS);
+    }
+}
+
+/// The body of [`crictl_restores_the_security_profiles_of_a_checkpoint`], for
+/// each repeat: checkpoints of containers under the default security profiles
+/// and under a Localhost profile, with the restored processes' security
+/// assertions.
+fn crictl_restores_the_security_profiles_of_a_checkpoint_run(attempt: usize, total: usize) {
     let apparmor = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
         .is_ok_and(|v| v.starts_with('Y'));
     if !apparmor {
@@ -3279,6 +3683,7 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
         &setup,
         "confined",
         serde_json::json!({"linux": {"security_context": defaults}}),
+        Some((attempt, total)),
     );
     // Each round tries a mkdir, which the profile denies.
     let probe = "i=0; while :; do if mkdir /tmp/m 2>/dev/null; then echo made; rmdir /tmp/m; \
@@ -3291,7 +3696,9 @@ fn crictl_restores_the_security_profiles_of_a_checkpoint() {
             "linux": {"security_context": {"seccomp": {"profile_type": 2,
                 "localhost_ref": deny_mkdir.display().to_string()}}}
         }),
+        Some((attempt, total)),
     );
+    let _ = (confined.timings, localhost.timings);
     // The new containers ask for no profiles at all.
     let mut unconfined = serde_json::json!({"seccomp": {"profile_type": 1}});
     if apparmor {
@@ -3373,6 +3780,7 @@ fn crictl_restores_image_volumes_from_the_new_container() {
             &setup,
             "t",
             serde_json::json!({"mounts": [data.clone(), img.clone()]}),
+            None,
         );
         let tar = read_as_root(&c.archive);
         let podbag: serde_json::Value =
@@ -3593,4 +4001,367 @@ fn crictl_refuses_checkpoints_in_user_namespace_pods() {
     assert!(err.contains("hostUsers: false"), "{err}");
     ok(&crictl(&socket, &["stop", "-t", "1", &ctr]));
     drop(setup);
+}
+
+#[cfg(target_os = "linux")]
+mod cri_grpc_client_tests {
+    use super::*;
+    use prost::Message;
+
+    fn sample_checkpoint_request() -> podbag::cri::pb::CheckpointContainerRequest {
+        podbag::cri::pb::CheckpointContainerRequest {
+            container_id: "ctr-1".to_string(),
+            location: "/tmp/ckpt.tar".to_string(),
+            timeout: 120,
+        }
+    }
+
+    fn spawn_mock_h2_server<F, Fut>(
+        handler: F,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(h2::RecvStream, h2::server::SendResponse<bytes::Bytes>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir for mock CRI server: {err}"),
+        };
+        let socket_path = dir.path().join("mock-cri.sock");
+        let socket_str = match socket_path.to_str() {
+            Some(s) => s.to_string(),
+            None => panic!("mock CRI socket path is not valid UTF-8: {socket_path:?}"),
+        };
+        let std_listener = match std::os::unix::net::UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            Err(err) => panic!("failed to bind mock CRI socket {socket_str}: {err}"),
+        };
+        if let Err(err) = std_listener.set_nonblocking(true) {
+            panic!("failed to set mock CRI socket nonblocking: {err}");
+        }
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => panic!("failed to build tokio runtime for mock CRI server: {err}"),
+            };
+            rt.block_on(async move {
+                let listener = match tokio::net::UnixListener::from_std(std_listener) {
+                    Ok(listener) => listener,
+                    Err(err) => panic!("failed to adopt mock CRI listener into tokio: {err}"),
+                };
+                let (io, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(err) => panic!("mock CRI server failed to accept connection: {err}"),
+                };
+                let mut conn = match h2::server::handshake(io).await {
+                    Ok(conn) => conn,
+                    Err(err) => panic!("mock CRI server HTTP/2 handshake failed: {err}"),
+                };
+                if let Some(Ok((req, respond))) = conn.accept().await {
+                    let (_parts, body) = req.into_parts();
+                    let h = tokio::spawn(handler(body, respond));
+                    while conn.accept().await.is_some() {}
+                    let _ = closed_tx.send(());
+                    h.abort();
+                }
+            });
+        });
+        (dir, socket_str, closed_rx, handle)
+    }
+
+    fn join_server(server: std::thread::JoinHandle<()>) {
+        if let Err(payload) = server.join() {
+            panic!("mock CRI server thread panicked: {payload:?}");
+        }
+    }
+
+    #[test]
+    fn cri_grpc_rejects_non_200_http_status() {
+        let (_dir, sock, _closed, server) =
+            spawn_mock_h2_server(|mut body, mut respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                let resp = match http::Response::builder()
+                    .status(http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                    .body(())
+                {
+                    Ok(resp) => resp,
+                    Err(err) => panic!("failed to build HTTP 415 response: {err}"),
+                };
+                let _ = respond.send_response(resp, true);
+            });
+        let err = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(payload) => panic!(
+                "expected HTTP 415 error, got Ok payload of {} bytes",
+                payload.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(err.contains("415"), "expected HTTP 415 error, got: {err}");
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_rejects_missing_grpc_status() {
+        let (_dir, sock, _closed, server) =
+            spawn_mock_h2_server(|mut body, mut respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                let resp = match http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                {
+                    Ok(resp) => resp,
+                    Err(err) => panic!("failed to build HTTP 200 response: {err}"),
+                };
+                let mut send = match respond.send_response(resp, false) {
+                    Ok(send) => send,
+                    Err(err) => panic!("failed to send HTTP 200 response headers: {err}"),
+                };
+                let framed = podbag::cri::grpc::frame(
+                    &podbag::cri::pb::CheckpointContainerResponse {}.encode_to_vec(),
+                );
+                if let Err(err) = send.send_data(bytes::Bytes::from(framed), true) {
+                    panic!("failed to send framed gRPC payload: {err}");
+                }
+            });
+        let err = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(payload) => panic!(
+                "expected missing grpc-status error, got Ok payload of {} bytes",
+                payload.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("missing grpc-status"),
+            "expected missing grpc-status error, got: {err}"
+        );
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_rejects_missing_response_message() {
+        let (_dir, sock, _closed, server) =
+            spawn_mock_h2_server(|mut body, mut respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                let resp = match http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                {
+                    Ok(resp) => resp,
+                    Err(err) => panic!("failed to build trailers-only response: {err}"),
+                };
+                let _ = respond.send_response(resp, true);
+            });
+        let err = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(payload) => panic!(
+                "expected missing response message error, got Ok payload of {} bytes",
+                payload.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("invalid gRPC response message"),
+            "expected invalid gRPC response message error, got: {err}"
+        );
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_decodes_percent_encoded_grpc_message() {
+        let (_dir, sock, _closed, server) =
+            spawn_mock_h2_server(|mut body, mut respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                let encoded = podbag::cri::grpc::percent_encode("CRIU failed\nline 2 (100% done)");
+                let resp = match http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "13")
+                    .header("grpc-message", encoded)
+                    .body(())
+                {
+                    Ok(resp) => resp,
+                    Err(err) => panic!("failed to build gRPC status 13 response: {err}"),
+                };
+                let _ = respond.send_response(resp, true);
+            });
+        let err = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(payload) => panic!(
+                "expected gRPC status 13 error, got Ok payload of {} bytes",
+                payload.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("gRPC status 13") && err.contains("CRIU failed\nline 2 (100% done)"),
+            "expected decoded grpc-message, got: {err}"
+        );
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_timeout_cancels_in_flight_connection() {
+        let (_dir, sock, closed_rx, server) =
+            spawn_mock_h2_server(|mut body, _respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                // Hold stream open without replying until the client cancels the connection.
+                std::future::pending::<()>().await;
+            });
+        let started = Instant::now();
+        let err = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_millis(150)),
+        ) {
+            Ok(payload) => panic!(
+                "expected client deadline timeout error, got Ok payload of {} bytes",
+                payload.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("client deadline"),
+            "expected client deadline error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        if let Err(err) = closed_rx.recv_timeout(Duration::from_secs(2)) {
+            panic!("server did not observe connection close after client timeout: {err}");
+        }
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_accepts_valid_checkpoint_response() {
+        let (_dir, sock, _closed, server) =
+            spawn_mock_h2_server(|mut body, mut respond| async move {
+                while let Some(Ok(_)) = body.data().await {}
+                let resp = match http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                {
+                    Ok(resp) => resp,
+                    Err(err) => panic!("failed to build valid HTTP 200 response: {err}"),
+                };
+                let mut send = match respond.send_response(resp, false) {
+                    Ok(send) => send,
+                    Err(err) => panic!("failed to send valid HTTP 200 response headers: {err}"),
+                };
+                let framed = podbag::cri::grpc::frame(
+                    &podbag::cri::pb::CheckpointContainerResponse {}.encode_to_vec(),
+                );
+                if let Err(err) = send.send_data(bytes::Bytes::from(framed), false) {
+                    panic!("failed to send valid gRPC payload: {err}");
+                }
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                if let Err(err) = send.send_trailers(trailers) {
+                    panic!("failed to send grpc-status trailers: {err}");
+                }
+            });
+        let payload = match cri_call_unix(
+            &sock,
+            "RuntimeService/CheckpointContainer",
+            &sample_checkpoint_request(),
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(payload) => payload,
+            Err(err) => panic!("expected valid CheckpointContainer response, got error: {err}"),
+        };
+        if let Err(err) = podbag::cri::pb::CheckpointContainerResponse::decode(&payload[..]) {
+            panic!("failed to decode CheckpointContainerResponse: {err}");
+        }
+        join_server(server);
+    }
+
+    #[test]
+    fn cri_grpc_staged_dump_log_distinguishes_missing_from_other_errors() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"line 1\nline 2\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(format_staged_dump_log(Ok(ok_out)), "line 1\nline 2");
+
+        let empty_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            format_staged_dump_log(Ok(empty_out)),
+            "(staged dump.log is empty)"
+        );
+
+        let missing_out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"tail: cannot open '/tmp/dump.log' for reading: No such file or directory\n"
+                .to_vec(),
+        };
+        assert!(
+            format_staged_dump_log(Ok(missing_out)).contains("removed with the staging directory")
+        );
+
+        let sudo_prompt = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"sudo: a password is required\n".to_vec(),
+        };
+        let sudo_msg = format_staged_dump_log(Ok(sudo_prompt));
+        assert!(
+            sudo_msg.contains("exit"),
+            "expected exit status: {sudo_msg}"
+        );
+        assert!(
+            sudo_msg.contains("sudo: a password is required"),
+            "expected sudo stderr: {sudo_msg}"
+        );
+        assert!(!sudo_msg.contains("removed with the staging directory"));
+
+        let spawn_err = format_staged_dump_log(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert!(spawn_err.contains("permission denied"));
+        assert!(!spawn_err.contains("removed with the staging directory"));
+    }
 }

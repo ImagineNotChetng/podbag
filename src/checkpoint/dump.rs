@@ -172,6 +172,19 @@ pub fn run_with_deadline<T>(pid: u32, limit: Duration, wait: impl FnOnce() -> T)
     (out, watchdog.join().unwrap_or(false))
 }
 
+/// The CRIU dump log still staged by a stopped helper, as a bounded excerpt for the
+/// failure report. Read it before [`clean_after_timeout`] removes the work folder:
+/// afterwards the log is gone. Returns `Ok("")` when the file exists and is empty,
+/// or `Err` when the data directory or log file cannot be read.
+pub fn staged_dump_log(id: &str) -> std::result::Result<String, String> {
+    let dirs = paths::dirs().map_err(|err| format!("could not resolve data dirs: {err}"))?;
+    let log = dirs
+        .container_dir(id)
+        .join("checkpoint.work")
+        .join(archive::DUMP_LOG);
+    criu::read_log_excerpt(&log).map_err(|err| format!("could not read {}: {err}", log.display()))
+}
+
 /// After a helper was stopped at its deadline: thaw the container (unless it was paused),
 /// and remove the half-written archive and the work folder.
 pub fn clean_after_timeout(id: &str, location: &str) {

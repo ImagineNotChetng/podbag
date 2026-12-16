@@ -89,6 +89,9 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "process"] }
 rustix = { version = "1", features = ["fs", "mount", "net", "pipe", "process", "system", "thread"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { version = "1", features = ["time"] }
+
 # The macOS front end: Virtualization.framework for the Linux VM.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -62,25 +62,125 @@ fn find_binary(
         .find(|p| exists(p))
 }
 
+/// Maximum tail bytes read from a CRIU log for timeout diagnostics, keeping RSS
+/// and CPU bounded even when a debug dump log grows to many megabytes.
+const MAX_LOG_EXCERPT_BYTES: u64 = 64 * 1024;
+
+fn log_errors_with_end(log: &str) -> (String, Option<usize>) {
+    let mut context = std::collections::VecDeque::with_capacity(6);
+    let mut out = Vec::with_capacity(20);
+    let mut last_idx = None;
+    for (idx, line) in log.lines().enumerate() {
+        if line.contains("Error") {
+            while let Some((prev_idx, prev)) = context.pop_front() {
+                if out.len() == 20 {
+                    return (out.join("\n"), last_idx);
+                }
+                out.push(prev);
+                last_idx = Some(prev_idx);
+            }
+            if out.len() == 20 {
+                return (out.join("\n"), last_idx);
+            }
+            out.push(line);
+            last_idx = Some(idx);
+            if out.len() == 20 {
+                return (out.join("\n"), last_idx);
+            }
+        } else {
+            if context.len() == 5 {
+                context.pop_front();
+            }
+            context.push_back((idx, line));
+        }
+    }
+    (out.join("\n"), last_idx)
+}
+
 /// The lines of a CRIU log that explain a failure: each line with `Error` and up to five
 /// lines before it, at most 20 lines (as runc's `logCriuErrors`).
 pub fn log_errors(log: &str) -> String {
-    let lines: Vec<&str> = log.lines().collect();
-    let mut keep = vec![false; lines.len()];
-    for (i, line) in lines.iter().enumerate() {
-        if line.contains("Error") {
-            for k in keep.iter_mut().take(i + 1).skip(i.saturating_sub(5)) {
-                *k = true;
-            }
+    log_errors_with_end(log).0
+}
+
+/// The part of a CRIU log worth reporting when a dump is stopped for running out of
+/// time: its error lines followed by the last 20 lines when the log continues past them
+/// (so an early recoverable error does not hide where CRIU stalled), or the last 20
+/// lines when CRIU logged no error.
+pub fn log_excerpt(log: &str) -> String {
+    let (errors, last_err_idx) = log_errors_with_end(log);
+    let mut tail = std::collections::VecDeque::with_capacity(20);
+    for (idx, line) in log.lines().enumerate() {
+        if tail.len() == 20 {
+            tail.pop_front();
         }
+        tail.push_back((idx, line));
     }
-    lines
-        .iter()
-        .zip(keep)
-        .filter_map(|(line, k)| k.then_some(*line))
-        .take(20)
+    let Some(last_err_idx) = last_err_idx else {
+        return tail
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    let tail_after: Vec<(usize, &str)> = tail
+        .into_iter()
+        .filter(|(idx, _)| *idx > last_err_idx)
+        .collect();
+    let Some(&(first_tail_idx, _)) = tail_after.first() else {
+        return errors;
+    };
+    let tail_text = tail_after
+        .into_iter()
+        .map(|(_, line)| line)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if first_tail_idx > last_err_idx + 1 {
+        format!("{errors}\n...\n{tail_text}")
+    } else {
+        format!("{errors}\n{tail_text}")
+    }
+}
+
+/// Read at most the last [`MAX_LOG_EXCERPT_BYTES`] of a CRIU log file and extract
+/// an excerpt for failure diagnostics. Returns `Err` when the file cannot be opened
+/// or read so callers can distinguish an unreadable log from an empty one.
+pub fn read_log_excerpt(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > MAX_LOG_EXCERPT_BYTES;
+    let mut starts_mid_line = false;
+    let window_bytes: Vec<u8> = if truncated {
+        // Seek one byte earlier than the tail window so we know whether the window
+        // begins at a line boundary (preceded by `\n`) or in the middle of a line.
+        let seek_back = MAX_LOG_EXCERPT_BYTES + 1;
+        file.seek(SeekFrom::End(-(seek_back as i64)))?;
+        let mut buf = Vec::with_capacity(seek_back as usize);
+        file.take(seek_back).read_to_end(&mut buf)?;
+        if let Some((&prev, rest)) = buf.split_first() {
+            starts_mid_line = prev != b'\n';
+            rest.to_vec()
+        } else {
+            buf
+        }
+    } else {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.take(MAX_LOG_EXCERPT_BYTES).read_to_end(&mut buf)?;
+        buf
+    };
+    let text = String::from_utf8_lossy(&window_bytes);
+    let slice = if starts_mid_line {
+        // Drop the partial first line unless doing so would leave nothing in a
+        // nonempty tail window (for example a single line longer than the window).
+        match text.split_once('\n') {
+            Some((_, rest)) if !rest.is_empty() => rest,
+            _ => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+    Ok(log_excerpt(slice))
 }
 
 /// How to start `criu swrk`.
@@ -204,11 +304,25 @@ impl Swrk {
             if !self.answers_in_time()? {
                 // SAFETY: a signal to the CRIU this Swrk started.
                 unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+                // Capture a bounded excerpt of the dump log now: the caller removes the
+                // staging directory (and this log with it) before reporting the failure.
+                let why = match read_log_excerpt(log) {
+                    Ok(excerpt) if !excerpt.is_empty() => format!(
+                        "CRIU did not answer in the time allowed, and was stopped:\n{excerpt}"
+                    ),
+                    Ok(_) => "CRIU did not answer in the time allowed, and was stopped \
+                              (dump log was empty)"
+                        .to_string(),
+                    Err(err) => format!(
+                        "CRIU did not answer in the time allowed, and was stopped \
+                         (could not read dump log: {err})"
+                    ),
+                };
                 return Err(Error::new(
                     ErrorKind::Runtime,
                     TOO_SLOW,
-                    "CRIU did not answer in the time allowed, and was stopped",
-                    format!("give it a longer timeout, or see {}", log.display()),
+                    why,
+                    "give it a longer timeout",
                 ));
             }
             let Some((resp, fd)) = self.receive()? else {
@@ -448,6 +562,166 @@ mod tests {
         lines[7] = "(00.1) Error (criu/mount.c:1): no mapping for /etc/hosts".to_string();
         let out = log_errors(&lines.join("\n"));
         assert_eq!(out, lines[2..8].join("\n"));
+    }
+
+    #[test]
+    fn log_excerpt_prefers_errors_and_falls_back_to_the_tail() {
+        // No error (CRIU stopped mid-dump): the last lines, at most 20.
+        let log = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            log_excerpt(&log),
+            (11..=30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // With an error near the end: the error lines plus any trailing lines without duplication.
+        let mut lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
+        lines[7] = "Error (criu/mount.c:1): no mapping".to_string();
+        let excerpt = log_excerpt(&lines.join("\n"));
+        assert_eq!(excerpt, lines[2..10].join("\n"));
+        assert_eq!(log_excerpt(""), "");
+    }
+
+    #[test]
+    fn log_excerpt_appends_tail_after_early_recoverable_error() {
+        let mut lines: Vec<String> = (1..=60).map(|i| format!("step {i}")).collect();
+        lines[2] = "Error (criu/files.c:1): recoverable probe error".to_string();
+        let excerpt = log_excerpt(&lines.join("\n"));
+        assert!(excerpt.contains("recoverable probe error"));
+        assert!(excerpt.contains("\n...\n"));
+        assert!(excerpt.contains("step 41"));
+        assert!(excerpt.ends_with("step 60"));
+
+        // When the error is already on the final line, do not repeat it.
+        let mut end_err: Vec<String> = (1..=30).map(|i| format!("step {i}")).collect();
+        end_err[29] = "Error (criu/cr-dump.c:2): fatal at end".to_string();
+        assert_eq!(log_excerpt(&end_err.join("\n")), end_err[24..30].join("\n"));
+    }
+
+    #[test]
+    fn read_log_excerpt_bounds_large_files_and_distinguishes_empty_from_missing() {
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let missing = tmp.path().join("missing.log");
+        match read_log_excerpt(&missing) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => panic!("expected NotFound for missing log, got {other:?}"),
+        }
+
+        let empty = tmp.path().join("empty.log");
+        if let Err(err) = std::fs::write(&empty, b"") {
+            panic!("failed to write empty log: {err}");
+        }
+        match read_log_excerpt(&empty) {
+            Ok(excerpt) => assert_eq!(excerpt, ""),
+            Err(err) => panic!("expected Ok empty excerpt, got {err}"),
+        }
+
+        // Write > 2x MAX_LOG_EXCERPT_BYTES so the reader seeks to the tail and
+        // never loads the whole file into memory.
+        let big = tmp.path().join("big.log");
+        let mut content = String::new();
+        for i in 1..=5000 {
+            content.push_str(&format!(
+                "(00.000) dump step {i:05}: padding-padding-padding\n"
+            ));
+        }
+        assert!(content.len() as u64 > MAX_LOG_EXCERPT_BYTES * 2);
+        if let Err(err) = std::fs::write(&big, &content) {
+            panic!("failed to write big log: {err}");
+        }
+        let excerpt = match read_log_excerpt(&big) {
+            Ok(text) => text,
+            Err(err) => panic!("expected Ok excerpt for big log, got {err}"),
+        };
+        let excerpt_lines: Vec<&str> = excerpt.lines().collect();
+        assert_eq!(excerpt_lines.len(), 20);
+        assert!(
+            excerpt_lines
+                .first()
+                .is_some_and(|line| line.contains("dump step 04981"))
+        );
+        assert!(
+            excerpt_lines
+                .last()
+                .is_some_and(|line| line.contains("dump step 05000"))
+        );
+    }
+
+    #[test]
+    fn read_log_excerpt_preserves_complete_error_at_window_boundary() {
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let path = tmp.path().join("boundary-error.log");
+        let error_line = "Error (criu/cr-dump.c:99): exact boundary failure\n";
+        let trailing_len = MAX_LOG_EXCERPT_BYTES as usize - error_line.len();
+        let mut tail = String::with_capacity(MAX_LOG_EXCERPT_BYTES as usize);
+        tail.push_str(error_line);
+        while tail.len() + 20 <= MAX_LOG_EXCERPT_BYTES as usize {
+            tail.push_str("after-error line...\n");
+        }
+        let rem = MAX_LOG_EXCERPT_BYTES as usize - tail.len();
+        if rem > 0 {
+            tail.push_str(&"x".repeat(rem - 1));
+            tail.push('\n');
+        }
+        assert_eq!(tail.len(), MAX_LOG_EXCERPT_BYTES as usize);
+        assert!(trailing_len > 0);
+
+        // Prepend a complete line ending in '\n' so error_line starts at exact -64 KiB.
+        let mut full = String::from("prefix line before window\n");
+        full.push_str(&tail);
+        if let Err(err) = std::fs::write(&path, &full) {
+            panic!("failed to write boundary-error log: {err}");
+        }
+
+        let excerpt = match read_log_excerpt(&path) {
+            Ok(text) => text,
+            Err(err) => panic!("expected Ok excerpt for boundary-error log, got {err}"),
+        };
+        assert!(
+            excerpt.contains("exact boundary failure"),
+            "complete error line at tail boundary was dropped: {excerpt:?}"
+        );
+    }
+
+    #[test]
+    fn read_log_excerpt_never_returns_empty_for_nonempty_single_long_line() {
+        let tmp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        for (name, trailing_nl) in [("long-with-nl.log", true), ("long-no-nl.log", false)] {
+            let path = tmp.path().join(name);
+            let mut content = "A".repeat(MAX_LOG_EXCERPT_BYTES as usize + 128);
+            content.push_str("Error: tail-marker");
+            if trailing_nl {
+                content.push('\n');
+            }
+            if let Err(err) = std::fs::write(&path, &content) {
+                panic!("failed to write {name}: {err}");
+            }
+            let excerpt = match read_log_excerpt(&path) {
+                Ok(text) => text,
+                Err(err) => panic!("expected Ok excerpt for {name}, got {err}"),
+            };
+            assert!(
+                !excerpt.is_empty(),
+                "nonempty file {name} produced an empty excerpt"
+            );
+            assert!(
+                excerpt.contains("tail-marker"),
+                "expected tail marker in excerpt for {name}"
+            );
+        }
     }
 
     #[test]
