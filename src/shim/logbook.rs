@@ -111,7 +111,7 @@ impl LogWriter {
     }
 
     /// Add output. Complete lines are written now; a trailing partial line waits.
-    /// A line reaches at most [`MAX_LINE`] bytes; longer output is split there.
+    /// A line reaches at most [`MAX_LINE`] bytes. JSON splits keep UTF-8 characters intact.
     pub fn write(&mut self, stream: Stream, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
             let partial = &mut self.partial[stream as usize];
@@ -124,7 +124,12 @@ impl LogWriter {
             partial.extend_from_slice(&chunk[..end]);
             bytes = &bytes[end..];
             if partial.last() == Some(&b'\n') || partial.len() == MAX_LINE {
-                let line = std::mem::take(partial);
+                let mut line = std::mem::take(partial);
+                // Only JSON decodes each record separately; CRI writes the original bytes.
+                if self.cri.is_none() && line.len() == MAX_LINE {
+                    let split = line.len() - incomplete_utf8_suffix_len(&line);
+                    *partial = line.split_off(split);
+                }
                 self.emit(stream, &line)?;
             }
         }
@@ -228,6 +233,26 @@ impl LogWriter {
             .map_err(|e| log_error(&current, e))?;
         self.size = 0;
         Ok(())
+    }
+}
+
+/// Length of a trailing prefix of a UTF-8 character that needs more bytes.
+fn incomplete_utf8_suffix_len(line: &[u8]) -> usize {
+    // Look back at most one UTF-8 character, skipping continuation bytes.
+    let Some(offset) = line
+        .iter()
+        .rev()
+        .take(4)
+        .position(|byte| byte & 0xC0 != 0x80)
+    else {
+        return 0;
+    };
+    let suffix_len = offset + 1;
+    let suffix = &line[line.len() - suffix_len..];
+    if std::str::from_utf8(suffix).is_err_and(|error| error.error_len().is_none()) {
+        suffix_len
+    } else {
+        0
     }
 }
 
@@ -452,6 +477,63 @@ mod tests {
         let all = lines(tmp.path());
         assert!(all.iter().all(|(_, l)| l.len() <= MAX_LINE));
         assert_eq!(all.iter().map(|(_, l)| l.len()).sum::<usize>(), 50_000);
+    }
+
+    #[test]
+    fn json_logs_preserve_characters_across_the_record_limit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            for character in ['é', '한', '🦀'] {
+                for bytes_at_limit in 1..character.len_utf8() {
+                    let tmp = tempfile::tempdir()?;
+                    let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
+                    let mut expected = "x".repeat(MAX_LINE - bytes_at_limit);
+                    expected.push(character);
+                    expected.push('\n');
+                    let bytes = expected.as_bytes();
+
+                    w.write(stream, &bytes[..MAX_LINE])?;
+                    w.write(stream, &bytes[MAX_LINE..])?;
+                    w.flush_partial()?;
+
+                    let all = lines(tmp.path());
+                    assert_eq!(all.len(), 2);
+                    assert!(
+                        all.iter()
+                            .all(|(s, line)| *s == stream && line.len() <= MAX_LINE),
+                        "{stream:?}, {character:?}, {bytes_at_limit} bytes at limit"
+                    );
+                    let actual: String = all.into_iter().map(|(_, line)| line).collect();
+                    assert!(
+                        actual == expected,
+                        "{stream:?}, {character:?}, {bytes_at_limit} bytes at limit"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_logs_still_replace_invalid_utf8_and_flush_an_incomplete_character()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
+        let mut bytes = vec![b'x'; MAX_LINE - 1];
+        bytes[0] = 0xFF;
+        bytes.extend_from_slice("한".as_bytes());
+        bytes.extend_from_slice(&[0xF0, 0x9F]);
+
+        w.write(Stream::Stdout, &bytes)?;
+        w.flush_partial()?;
+
+        let actual: String = lines(tmp.path())
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        assert!(actual == String::from_utf8_lossy(&bytes));
+        assert_eq!(w.pending(Stream::Stdout), 0);
+        Ok(())
     }
 
     #[test]
