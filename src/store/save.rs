@@ -482,6 +482,47 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_legacy_image_name_loads_into_a_fresh_store() -> Result<()> {
+        let temporary_store = || {
+            tempfile::tempdir().map_err(|error| {
+                Error::io(
+                    "cannot create a temporary store",
+                    &error,
+                    "check the temporary directory",
+                )
+            })
+        };
+        let source_dir = temporary_store()?;
+        let source = Store::open_at(source_dir.path().join("store"), false, false)?;
+        let payload = layer(|tar| add(tar, "payload", tar::EntryType::Regular, b"legacy image"));
+        source.import_for_test("app:1", vec![payload], 1)?;
+
+        let legacy_name = "docker.io/library/qa___one:latest";
+        source.update_refs(|refs| -> Result<()> {
+            let name = "docker.io/library/app:1";
+            let entry = refs
+                .remove(name)
+                .ok_or_else(|| super::super::not_pulled(name))?;
+            refs.insert(legacy_name.to_string(), entry);
+            Ok(())
+        })??;
+
+        let mut archive = Vec::new();
+        source.save(&[legacy_name.to_string()], &mut archive)?;
+        let fresh_dir = temporary_store()?;
+        let fresh = Store::open_at(fresh_dir.path().join("store"), false, false)?;
+        let report = fresh.load(&mut archive.as_slice(), u64::MAX, &HashMap::new)?;
+        assert_eq!(report.names, [legacy_name]);
+        let (stored_name, image) = fresh.find(legacy_name)?;
+        assert_eq!(stored_name, legacy_name);
+        let payload_path = fresh.rootfs_path(&image.digest).join("payload");
+        let contents = std::fs::read(&payload_path)
+            .map_err(|error| super::super::io_error(&payload_path, error))?;
+        assert_eq!(contents, b"legacy image");
+        Ok(())
+    }
+
+    #[test]
     fn a_saved_image_loads_back_with_the_same_files() {
         use tar::EntryType as T;
         let tmp = tempfile::tempdir().unwrap();

@@ -351,6 +351,37 @@ mod tests {
     }
 
     #[test]
+    fn find_resolves_a_stored_name_that_is_no_longer_a_valid_name() -> Result<()> {
+        let (_tmp, store) = store();
+        let layer = tar_with("f", b"x");
+        let made = store.commit_layer(
+            &[],
+            &mut |w| copy_all(&mut &layer[..], w, "the layer"),
+            ImageConfig::default(),
+            1,
+        )?;
+        store.name_image(&made.image, &["app:1".to_string()], u64::MAX, &HashMap::new)?;
+        let legacy_name = "docker.io/library/qa___one:latest";
+        store.update_refs(|refs| -> Result<()> {
+            let source_name = "docker.io/library/app:1";
+            let entry = refs
+                .remove(source_name)
+                .ok_or_else(|| super::super::not_pulled(source_name))?;
+            refs.insert(legacy_name.to_string(), entry);
+            Ok(())
+        })??;
+
+        let (name, record) = store.find(legacy_name)?;
+        assert_eq!(name, legacy_name);
+        assert_eq!(record.digest, made.image);
+        match store.find("docker.io/library/other___one:latest") {
+            Err(error) => assert_eq!(error.kind, ErrorKind::NotFound),
+            Ok((name, _)) => panic!("unexpectedly found {name}"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn names_move_and_old_unnamed_images_go() {
         let (_tmp, store) = store();
         let layer = tar_with("f", b"x");

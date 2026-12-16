@@ -862,11 +862,13 @@ impl Store {
                 }
             }
         }
-        let name = Reference::parse(name_or_digest)
-            .map(|r| r.name())
-            .map_err(|_| not_pulled(name_or_digest))?;
-        match refs.get(&name) {
-            Some(r) => Ok((name, self.read_record(&r.digest)?)),
+        let stored_name = match Reference::parse(name_or_digest) {
+            Ok(reference) => reference.name(),
+            Err(_) if refs.contains_key(name_or_digest) => name_or_digest.to_string(),
+            Err(_) => return Err(not_pulled(name_or_digest)),
+        };
+        match refs.get(&stored_name) {
+            Some(entry) => Ok((stored_name, self.read_record(&entry.digest)?)),
             None => Err(not_pulled(name_or_digest)),
         }
     }
@@ -3826,6 +3828,32 @@ mod tests {
         assert_eq!(s.find("b").unwrap().1.digest, a.digest);
         assert!(!s.image_dir(&b.digest).exists());
         assert_eq!(s.objects.total_size().unwrap().0, 1, "b's object is swept");
+    }
+
+    #[test]
+    fn tagging_rejects_three_underscores_without_changing_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|error| {
+            Error::io(
+                "cannot create a temporary store",
+                &error,
+                "check the temporary directory",
+            )
+        })?;
+        let store = Store::open_at(tmp.path().join("store"), false, false)?;
+        let source_image = store.import_for_test("app:1", vec![file_layer(&[("x", b"1")])], 1)?;
+        let images_before = store.list()?;
+        let objects_before = store.objects.total_size()?;
+        let invalid_target = "qa___one:latest";
+
+        match store.tag("app:1", invalid_target, &HashMap::new) {
+            Err(error) => assert_eq!(error.kind, ErrorKind::InvalidInput),
+            Ok(name) => panic!("unexpectedly tagged the image as {name}"),
+        }
+
+        assert_eq!(store.list()?, images_before);
+        assert_eq!(store.objects.total_size()?, objects_before);
+        assert_eq!(store.find("app:1")?.1.digest, source_image.digest);
+        Ok(())
     }
 
     #[test]

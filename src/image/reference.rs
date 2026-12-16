@@ -16,6 +16,18 @@ pub struct Reference {
 impl Reference {
     /// Parse an image name the way `docker pull` does.
     pub fn parse(s: &str) -> Result<Reference> {
+        Self::parse_with_path_check(s, is_path_component)
+    }
+
+    /// Docker-format archives may contain tags written before stricter validation.
+    pub(crate) fn parse_archive_tag(s: &str) -> Result<Reference> {
+        Self::parse_with_path_check(s, is_legacy_path_component)
+    }
+
+    fn parse_with_path_check(
+        s: &str,
+        valid_path_component: impl Fn(&str) -> bool,
+    ) -> Result<Reference> {
         let invalid = |why: &str| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -69,7 +81,7 @@ impl Reference {
         } else {
             repository
         };
-        if !repository.split('/').all(is_path_component) {
+        if !repository.split('/').all(valid_path_component) {
             return Err(invalid(
                 "a repository uses lowercase letters, digits and the separators '.', '_', '-' and '/'",
             ));
@@ -151,14 +163,41 @@ fn is_tag(t: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// A path component is lowercase alphanumeric runs joined by one separator each, as in the
+/// distribution reference grammar: a single `.`, one or two `_`, or any number of `-`.
 fn is_path_component(c: &str) -> bool {
     let alnum = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
-    !c.is_empty()
-        && c.starts_with(alnum)
-        && c.ends_with(alnum)
-        && c.chars()
+    if !(c.starts_with(alnum) && c.ends_with(alnum)) {
+        return false;
+    }
+    let mut run: Option<(char, usize)> = None;
+    for ch in c.chars() {
+        if alnum(ch) {
+            run = None;
+            continue;
+        }
+        run = match (run, ch) {
+            (None, '.' | '_' | '-') => Some((ch, 1)),
+            (Some((sep, n)), _) if sep == ch => Some((sep, n + 1)),
+            _ => return false,
+        };
+        match run {
+            Some(('.', n)) if n > 1 => return false,
+            Some(('_', n)) if n > 2 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_legacy_path_component(component: &str) -> bool {
+    let alnum = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    component.starts_with(alnum)
+        && component.ends_with(alnum)
+        && component
+            .chars()
             .all(|ch| alnum(ch) || matches!(ch, '.' | '_' | '-'))
-        && !c.contains("..")
+        && !component.contains("..")
 }
 
 #[cfg(test)]
@@ -230,6 +269,38 @@ mod tests {
             let e = Reference::parse(bad).unwrap_err();
             assert_eq!(e.kind, ErrorKind::InvalidInput, "{bad:?}");
             assert_eq!(e.what, format!("invalid image name {bad:?}"));
+        }
+    }
+
+    #[test]
+    fn path_component_separators_follow_the_reference_grammar() {
+        for good in [
+            "qa_one",
+            "qa__one",
+            "qa.one",
+            "qa-one",
+            "qa---one",
+            "a_b.c-d__e",
+            "ghcr.io/my__org/my_app",
+        ] {
+            assert!(Reference::parse(good).is_ok(), "{good:?} should parse");
+        }
+        for bad in [
+            "qa___one",
+            "qa____one",
+            "docker.io/library/qa___one",
+            "qa..one",
+            "qa_.one",
+            "qa._one",
+            "qa-_one",
+            "qa_-one",
+            "_qa",
+            "qa_",
+            "-qa",
+            "qa.",
+        ] {
+            let e = Reference::parse(bad).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidInput, "{bad:?}");
         }
     }
 
