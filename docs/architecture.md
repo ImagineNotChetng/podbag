@@ -109,7 +109,9 @@ base, with the same jars:
   have new times.
 
 - Downloads stay the same: registries serve layers, and podbag downloads them whole before
-  it splits them into files.
+  it splits them into files. `podbag pull` shows, for each layer it downloads, how many
+  bytes of its files were stored already: what a pull of only the missing files could
+  skip.
 - Pushes: a layer that the registry does not have already is written again from its
   files, so it gets a new digest, as with `docker save`. A layer that came from the same
   registry is mounted there, not sent.

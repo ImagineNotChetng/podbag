@@ -571,10 +571,14 @@ mod linux_ops {
                 index,
                 digest,
                 bytes,
+                file_bytes,
+                stored_bytes,
             } => PullEvent::LayerDone {
                 index,
                 digest: digest.to_string(),
                 bytes,
+                file_bytes,
+                stored_bytes,
             },
         };
         if let Ok(line) = serde_json::to_string(&ev) {
@@ -618,16 +622,45 @@ mod linux_ops {
                 index,
                 digest,
                 bytes,
+                file_bytes,
+                stored_bytes,
             } => {
                 eprintln!(
-                    "  layer {} {}: done ({})",
-                    index + 1,
-                    short(digest),
-                    crate::image::human_size(*bytes)
+                    "{}",
+                    super::layer_done_line(*index, digest, *bytes, *file_bytes, *stored_bytes)
                 )
             }
         }
     }
+}
+
+/// How `podbag pull` shows a downloaded layer: its size, and how much of its files the
+/// store had already, which a pull of only the missing files could skip.
+#[cfg(any(test, target_os = "linux"))]
+fn layer_done_line(
+    index: usize,
+    digest: &str,
+    bytes: u64,
+    file_bytes: u64,
+    stored_bytes: u64,
+) -> String {
+    use crate::image::{human_size, short_id};
+    let mut line = format!(
+        "  layer {} {}: done ({})",
+        index + 1,
+        short_id(digest),
+        human_size(bytes)
+    );
+    if file_bytes > 0 {
+        // Rounded down: 100% only when every byte was there.
+        let percent = u128::from(stored_bytes) * 100 / u128::from(file_bytes);
+        line.push_str(&format!(
+            "; {} of its {} of files were stored already ({percent}%)",
+            human_size(stored_bytes),
+            human_size(file_bytes)
+        ));
+    }
+    line
 }
 
 /// The digests of the images `names` names, each once, and the names a container uses
@@ -656,6 +689,23 @@ fn named_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_downloaded_layer_shows_the_file_bytes_stored_already() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        assert_eq!(
+            layer_done_line(2, &digest, 30_200_000, 100_700_000, 87_900_000),
+            "  layer 3 abababababab: done (30.2MB); 87.9MB of its 101MB of files were \
+             stored already (87%)"
+        );
+        // Not 100% unless every byte was there.
+        assert!(layer_done_line(0, &digest, 10, 1000, 999).ends_with("(99%)"));
+        // A layer with no file contents shows its size only.
+        assert_eq!(
+            layer_done_line(0, &digest, 32, 0, 0),
+            "  layer 1 abababababab: done (32B)"
+        );
+    }
 
     #[test]
     fn named_images_go_once_by_digest() {

@@ -126,10 +126,14 @@ pub enum Progress<'a> {
         index: usize,
         digest: &'a str,
     },
+    /// Layer `index` was downloaded (`bytes`) and stored. Its regular files had
+    /// `file_bytes`, of which `stored_bytes` were stored already.
     LayerDone {
         index: usize,
         digest: &'a str,
         bytes: u64,
+        file_bytes: u64,
+        stored_bytes: u64,
     },
 }
 
@@ -998,7 +1002,7 @@ impl Store {
             }
             let compression = manifest::layer_compression(&desc.media_type)?;
             let blob = registry.open_blob(r, desc)?;
-            let bytes = self.ingest_layer(
+            let (bytes, files) = self.ingest_layer(
                 Source::Registry(r),
                 blob,
                 compression,
@@ -1010,6 +1014,8 @@ impl Store {
                 index: i,
                 digest: &desc.digest,
                 bytes,
+                file_bytes: files.total,
+                stored_bytes: files.stored,
             });
         }
         self.assemble(
@@ -1028,6 +1034,7 @@ impl Store {
     }
 
     /// Read one layer blob: check its digest and diff_id while storing its files.
+    /// Returns the bytes read, and the bytes of its files with those stored already.
     fn ingest_layer(
         &self,
         source: Source<'_>,
@@ -1036,7 +1043,7 @@ impl Store {
         digest: &str,
         size: u64,
         diff_id: &str,
-    ) -> Result<u64> {
+    ) -> Result<(u64, layer::FileBytes)> {
         let read_error = |e: std::io::Error| {
             Error::new(
                 ErrorKind::Runtime,
@@ -1047,7 +1054,7 @@ impl Store {
         };
         // Read at most one byte more than promised, so an endless stream cannot fill the disk.
         let mut compressed = HashingReader::new(blob.take(size.saturating_add(1)));
-        let parsed: Result<(Vec<layer::Entry>, String)> = (|| {
+        let parsed: Result<(Vec<layer::Entry>, layer::FileBytes, String)> = (|| {
             let decoder: Box<dyn Read + '_> = match compression {
                 Compression::None => Box::new(&mut compressed),
                 Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(&mut compressed)),
@@ -1056,9 +1063,9 @@ impl Store {
                 ))),
             };
             let mut plain = HashingReader::new(decoder);
-            let entries = layer::read_layer(&mut plain, &self.objects)?;
+            let (entries, files) = layer::read_layer_counted(&mut plain, &self.objects)?;
             std::io::copy(&mut plain, &mut std::io::sink()).map_err(read_error)?;
-            Ok((entries, plain.digest()))
+            Ok((entries, files, plain.digest()))
         })();
         // Check the blob digest before reporting any parse error: a corrupted download
         // usually shows up first as a broken gzip or tar stream, and the digest names the
@@ -1085,12 +1092,12 @@ impl Store {
         if compressed.digest() != digest {
             return Err(source.mismatch(digest));
         }
-        let (entries, plain_digest) = parsed?;
+        let (entries, files, plain_digest) = parsed?;
         if plain_digest != diff_id {
             return Err(source.mismatch(diff_id));
         }
         self.write_layer_index(diff_id, entries)?;
-        Ok(compressed.count)
+        Ok((compressed.count, files))
     }
 
     fn write_layer_index(&self, diff_id: &str, entries: Vec<layer::Entry>) -> Result<()> {
@@ -2669,6 +2676,49 @@ mod tests {
         h.set_size(data.len() as u64);
         b.append_data(&mut h, path, data).unwrap();
         b.into_inner().unwrap()
+    }
+
+    /// A pull reports, for each layer it downloads, how many bytes of its files the store
+    /// had already: here `lib`, which the first layer brought.
+    #[test]
+    fn a_downloaded_layer_counts_its_files_stored_already() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(&tmp);
+        let r = Reference::parse("example.com/app:v2").unwrap();
+        let ingest = |layer: Vec<u8>| {
+            let id = format!("sha256:{}", crate::image::registry::sha256_hex(&layer));
+            let size = layer.len() as u64;
+            let source = Box::new(std::io::Cursor::new(layer));
+            store
+                .ingest_layer(
+                    Source::Registry(&r),
+                    source,
+                    Compression::None,
+                    &id,
+                    size,
+                    &id,
+                )
+                .unwrap()
+        };
+        let (_, files) = ingest(file_layer(&[("lib", b"shared"), ("app", b"v1")]));
+        assert_eq!(
+            files,
+            layer::FileBytes {
+                total: 8,
+                stored: 0
+            }
+        );
+        let second = file_layer(&[("lib", b"shared"), ("app", b"v2!")]);
+        let size = second.len() as u64;
+        let (bytes, files) = ingest(second);
+        assert_eq!(bytes, size);
+        assert_eq!(
+            files,
+            layer::FileBytes {
+                total: 9,
+                stored: 6
+            }
+        );
     }
 
     #[cfg(unix)]

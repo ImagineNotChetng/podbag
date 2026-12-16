@@ -83,8 +83,26 @@ pub fn normalize_path(raw: &[u8]) -> Result<Option<String>> {
     Ok((!parts.is_empty()).then(|| parts.join("/")))
 }
 
+/// The bytes of a layer's regular files, and how many of them the object store had when
+/// they came: what a pull of only the missing files could skip (#472).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileBytes {
+    pub total: u64,
+    pub stored: u64,
+}
+
 /// Read a layer tar stream. File contents go to `objects`; the entries come back in order.
 pub fn read_layer(tar: impl Read, objects: &ObjectStore) -> Result<Vec<Entry>> {
+    read_layer_counted(tar, objects).map(|(entries, _)| entries)
+}
+
+/// [`read_layer`], counting the bytes of the layer's files that were stored already. A file
+/// that comes twice in the layer counts as stored the second time, as a pull of only the
+/// missing files would fetch it once.
+pub fn read_layer_counted(
+    tar: impl Read,
+    objects: &ObjectStore,
+) -> Result<(Vec<Entry>, FileBytes)> {
     let tar_error = |e: std::io::Error| {
         Error::new(
             ErrorKind::Runtime,
@@ -95,6 +113,7 @@ pub fn read_layer(tar: impl Read, objects: &ObjectStore) -> Result<Vec<Entry>> {
     };
     let mut archive = tar::Archive::new(tar);
     let mut entries = Vec::new();
+    let mut files = FileBytes::default();
     for item in archive.entries().map_err(tar_error)? {
         let mut item = item.map_err(tar_error)?;
         let Some(path) = normalize_path(&item.path_bytes())? else {
@@ -154,7 +173,12 @@ pub fn read_layer(tar: impl Read, objects: &ObjectStore) -> Result<Vec<Entry>> {
                     mode,
                     xattrs: xattrs.clone(),
                 };
-                let (object, size) = objects.insert(&mut item, &meta, Some(mtime))?;
+                let (object, size, reused) =
+                    objects.insert_with_reuse(&mut item, &meta, Some(mtime))?;
+                files.total += size;
+                if reused {
+                    files.stored += size;
+                }
                 EntryKind::File { object, size }
             }
             T::Directory => EntryKind::Dir,
@@ -200,7 +224,7 @@ pub fn read_layer(tar: impl Read, objects: &ObjectStore) -> Result<Vec<Entry>> {
         };
         entries.push(entry(path, kind));
     }
-    Ok(entries)
+    Ok((entries, files))
 }
 
 /// What an entry's PAX records add.
@@ -298,6 +322,48 @@ mod tests {
         );
         assert_eq!(normalize_path(b".").unwrap(), None);
         assert_eq!(normalize_path(b"/").unwrap(), None);
+    }
+
+    /// What a pull of only the missing files could skip: files stored already, with the
+    /// same owner and mode. The second copy of a new file is there when it comes.
+    #[test]
+    fn counts_the_file_bytes_stored_already() {
+        use tar::EntryType as T;
+        let tmp = tempfile::tempdir().unwrap();
+        let objects = ObjectStore::new(tmp.path().join("objects"), false).unwrap();
+        let meta = Meta {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            xattrs: vec![],
+        };
+        objects.insert(&mut &b"stored"[..], &meta, Some(1)).unwrap();
+        let tar = tar_of(|b| {
+            add(b, "etc", T::Directory, b"", None, 0o755, 0);
+            add(b, "etc/stored", T::Regular, b"stored", None, 0o644, 0);
+            add(b, "etc/owned", T::Regular, b"stored", None, 0o644, 101);
+            add(b, "etc/new", T::Regular, b"new file", None, 0o644, 0);
+            add(b, "etc/new-copy", T::Regular, b"new file", None, 0o644, 0);
+            add(b, "etc/link", T::Symlink, b"", Some("new"), 0o777, 0);
+            add(b, "etc/hard", T::Link, b"", Some("etc/new"), 0o644, 0);
+        });
+        let (_, files) = read_layer_counted(tar.as_slice(), &objects).unwrap();
+        assert_eq!(
+            files,
+            FileBytes {
+                total: 28,
+                stored: 14
+            }
+        );
+        // The same layer again: every file is there now.
+        let (_, files) = read_layer_counted(tar.as_slice(), &objects).unwrap();
+        assert_eq!(
+            files,
+            FileBytes {
+                total: 28,
+                stored: 28
+            }
+        );
     }
 
     #[test]
