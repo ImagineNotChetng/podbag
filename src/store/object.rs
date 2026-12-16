@@ -271,13 +271,16 @@ impl ObjectStore {
         // read does not matter, the contents just hashed are the object.
         let cold = self.cold_path(&key);
         let frozen = cold.exists();
-        let mtime = if frozen {
+        let header = if frozen {
             File::open(&cold)
                 .and_then(|mut f| super::zstd::read_cold_header(&mut f))
-                .map_or(mtime, |header| header.mtime)
+                .ok()
         } else {
-            mtime
+            None
         };
+        let mtime = header.as_ref().map_or(mtime, |header| header.mtime);
+        // Freezing an object cut short by a crash keeps it short.
+        let stored = header.is_some_and(|header| header.size == size);
         if self.set_owner {
             apply_owner(&file, meta).map_err(fail)?;
         }
@@ -308,7 +311,7 @@ impl ObjectStore {
         } else {
             std::fs::rename(tmp, &dest).map_err(fail)?;
         }
-        Ok((key, size, frozen))
+        Ok((key, size, stored))
     }
 
     /// A crash can leave an object's name on disk without all of its data: the object is
@@ -1558,6 +1561,32 @@ mod tests {
             assert!(reused);
             let m = std::fs::metadata(s.path(&key)).unwrap();
             assert_eq!(mtime_of(&m), Some(1234));
+            assert_eq!(std::fs::read(s.path(&key)).unwrap(), compressible());
+            assert!(!s.cold_path(&key).exists());
+        }
+
+        /// Freezing an object cut short by a crash keeps it short: the insert brings back
+        /// the whole contents, which the store did not have.
+        #[test]
+        fn a_frozen_object_cut_short_was_not_stored() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = store(&tmp);
+            let (key, size) = s
+                .insert(&mut &compressible()[..], &meta(0o644), Some(1))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(s.path(&key))
+                .unwrap()
+                .set_len(size / 2)
+                .unwrap();
+            s.freeze(&key).unwrap();
+            assert!(s.is_cold(&key));
+            let (again, _, reused) = s
+                .insert_with_reuse(&mut &compressible()[..], &meta(0o644), Some(1))
+                .unwrap();
+            assert_eq!(again, key);
+            assert!(!reused);
             assert_eq!(std::fs::read(s.path(&key)).unwrap(), compressible());
             assert!(!s.cold_path(&key).exists());
         }
