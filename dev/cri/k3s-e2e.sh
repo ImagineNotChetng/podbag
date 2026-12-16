@@ -131,6 +131,41 @@ check "kubectl exec with stdin" "$(echo from-stdin | k -n $ns exec -i deploy/web
 k -n $ns wait --for=condition=complete job/once --timeout=180s
 check "job logs" "$(k -n $ns logs job/once)" 'job done'
 k -n $ns wait --for=condition=Ready pod/talker --timeout=180s
+# A pod is ready before cluster DNS can answer: retry the lookup after CoreDNS is ready
+# (a "bad address" right after the talker was ready, as in #416).
+dns_diagnostics() {
+  k -n kube-system get pods -o wide || true
+  k -n kube-system logs -l k8s-app=kube-dns --tail=40 || true
+  k -n kube-system get svc kube-dns -o wide || true
+  k -n kube-system get endpoints kube-dns -o wide || true
+  k -n $ns get pods -o wide || true
+  timeout 10 "$k3s" kubectl -n "$ns" exec talker -- cat /etc/resolv.conf || true
+}
+if ! k -n kube-system rollout status deploy/coredns --timeout=300s; then
+  echo "FAIL: coredns rollout did not complete"
+  dns_diagnostics
+  exit 1
+fi
+dns_deadline=$(($(date +%s) + 60))
+dns_ok=0
+dns=""
+while :; do
+  rem=$((dns_deadline - $(date +%s)))
+  [ "$rem" -gt 0 ] || break
+  [ "$rem" -gt 10 ] && call_timeout=10 || call_timeout=$rem
+  if dns=$(timeout "$call_timeout" "$k3s" kubectl -n "$ns" exec talker -- nslookup "web.$ns.svc.cluster.local" 2>&1); then
+    dns_ok=1
+    break
+  fi
+  [ "$(date +%s)" -lt "$dns_deadline" ] || break
+  sleep 1
+done
+if [ "$dns_ok" -ne 1 ]; then
+  echo "FAIL: web.$ns.svc.cluster.local does not resolve from the talker pod:"
+  echo "$dns"
+  dns_diagnostics
+  exit 1
+fi
 check "service by name, from a pod" \
   "$(k -n $ns exec talker -- wget -qO- http://web.$ns.svc.cluster.local/ 2>&1)" 'Welcome to nginx'
 check "kubectl logs" "$(k -n $ns logs talker --tail=2)" 'tick'
