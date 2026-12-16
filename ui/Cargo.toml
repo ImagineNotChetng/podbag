@@ -13,7 +13,7 @@ wgpu = { version = "=30.0.2", default-features = false, features = ["std", "park
 glyphon = "=0.12.0"
 arboard = { version = "=3.7.0", default-features = false }
 pollster = "=1.0.3"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 # Icon rasterizer (SVG path data, strokes); already in the tree through swash.
 zeno = "=0.3.3"
 # Script names for the CJK font fallback; already in the tree through cosmic-text.

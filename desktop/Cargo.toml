@@ -24,7 +24,7 @@ podbag-ui = { path = "../ui" }
 # The mock backend serves previews (PODBAG_DESKTOP_MOCK=1) and the UI tests.
 podbag-desktop-core = { path = "../desktop-core", features = ["mock"] }
 serde_json = "1"
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 # The same vector rasterizer used by podbag-ui for its icons.
 zeno = "=0.3.3"
 
