@@ -408,4 +408,33 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn tail_does_not_replay_history_during_rotation() -> Result<(), Box<dyn std::error::Error>> {
+        for (mut tail, expected) in [(Some(0), ""), (Some(1), "two\n")] {
+            let tmp = tempfile::tempdir()?;
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"one\n")?;
+            writer.write(Stream::Stderr, b"two\n")?;
+            drop(writer);
+            // Poll between the writer's rename and the creation of the new log.
+            std::fs::rename(tmp.path().join("log.json"), tmp.path().join("log.json.1"))?;
+
+            let mut follower = LogFollower::new(tmp.path());
+            let mut read = || -> podbag::Result<String> {
+                Ok(log_batch(&follower.next_lines()?, &mut tail)
+                    .iter()
+                    .map(|line| line.log.as_str())
+                    .collect())
+            };
+            assert_eq!(read()?, expected);
+            assert_eq!(read()?, "");
+
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"three\n")?;
+            assert_eq!(read()?, "three\n");
+            assert_eq!(read()?, "");
+        }
+        Ok(())
+    }
 }

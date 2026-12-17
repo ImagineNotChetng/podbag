@@ -322,42 +322,53 @@ impl LogFollower {
     }
 
     pub fn next_lines(&mut self) -> Result<Vec<LogLine>> {
-        use std::os::unix::fs::MetadataExt;
         let mut out = Vec::new();
         let (current, previous) = (self.dir.join(CURRENT), self.dir.join(PREVIOUS));
-        let inode = |p: &Path| std::fs::metadata(p).ok().map(|m| m.ino());
-        match self.at {
-            None => {
-                if inode(&previous).is_some() {
-                    self.read_from(&previous, 0, &mut out)?;
-                }
-            }
-            Some((ino, offset)) if inode(&current) != Some(ino) => {
-                // Rotated: finish the old file, if it is still there.
-                if inode(&previous) == Some(ino) {
-                    self.read_from(&previous, offset, &mut out)?;
-                }
-                self.carry.clear();
-                self.at = None;
-            }
-            Some(_) => {}
+        // Use a single open of the current file: rotation can change what the path
+        // names between a metadata check and a read.
+        let current_file = Self::open_log(&current)?;
+        let current_ino = current_file.as_ref().map(|(_, ino)| *ino);
+        let followed_ino = self.at.map(|(ino, _)| ino);
+        if (followed_ino.is_none() || followed_ino != current_ino)
+            && let Some((file, ino)) = Self::open_log(&previous)?
+            && Some(ino) != current_ino
+            && followed_ino.is_none_or(|followed| followed == ino)
+        {
+            // Save the offset even if the writer has not recreated the current file.
+            self.read_from(&previous, file, ino, &mut out)?;
         }
-        let Some(ino) = inode(&current) else {
-            return Ok(out);
-        };
-        let offset = self.at.map_or(0, |(_, o)| o);
-        let end = self.read_from(&current, offset, &mut out)?;
-        self.at = Some((ino, end));
+        if let Some((file, ino)) = current_file {
+            self.read_from(&current, file, ino, &mut out)?;
+        }
         Ok(out)
     }
 
-    /// Parse complete lines from `offset` to the end. Returns the new offset.
-    fn read_from(&mut self, path: &Path, offset: u64, out: &mut Vec<LogLine>) -> Result<u64> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = match File::open(path) {
+    fn open_log(path: &Path) -> Result<Option<(File, u64)>> {
+        use std::os::unix::fs::MetadataExt;
+        let file = match File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(offset),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(log_error(path, e)),
+        };
+        let ino = file.metadata().map_err(|e| log_error(path, e))?.ino();
+        Ok(Some((file, ino)))
+    }
+
+    /// Parse complete lines and save the offset in the file they were read from.
+    fn read_from(
+        &mut self,
+        path: &Path,
+        mut file: File,
+        ino: u64,
+        out: &mut Vec<LogLine>,
+    ) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let offset = match self.at {
+            Some((followed, offset)) if followed == ino => offset,
+            _ => {
+                self.carry.clear();
+                0
+            }
         };
         let mut bytes = Vec::new();
         file.seek(SeekFrom::Start(offset))
@@ -370,7 +381,8 @@ impl LogFollower {
                 out.push(entry);
             }
         }
-        Ok(offset + bytes.len() as u64)
+        self.at = Some((ino, offset + bytes.len() as u64));
+        Ok(())
     }
 }
 
@@ -549,6 +561,35 @@ mod tests {
         }
         let want: Vec<String> = (0..30).map(|i| format!("line {i:02}\n")).collect();
         assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn follower_keeps_its_offset_while_current_file_is_missing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+        let mut follower = LogFollower::new(tmp.path());
+
+        writer.write(Stream::Stdout, b"one\n")?;
+        let first = follower.next_lines()?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].log, "one\n");
+
+        writer.write(Stream::Stdout, b"two\n")?;
+        drop(writer);
+        std::fs::rename(tmp.path().join(CURRENT), tmp.path().join(PREVIOUS))?;
+        let rotated = follower.next_lines()?;
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(rotated[0].log, "two\n");
+        assert!(follower.next_lines()?.is_empty());
+
+        let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+        writer.write(Stream::Stdout, b"three\n")?;
+        let current = follower.next_lines()?;
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].log, "three\n");
+        assert!(follower.next_lines()?.is_empty());
+        Ok(())
     }
 
     #[test]
