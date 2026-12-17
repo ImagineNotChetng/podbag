@@ -181,6 +181,9 @@ pub enum Cmd {
         /// Keep printing new output until the container ends
         #[arg(short, long)]
         follow: bool,
+        /// Show only the last N saved lines before following new output
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
         container: String,
     },
     /// Remove containers

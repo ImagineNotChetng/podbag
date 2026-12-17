@@ -3,7 +3,7 @@
 use crate::args::{ExecArgs, parse_env, parse_signal};
 use crate::image::report;
 use podbag::{
-    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, Status, Stream,
+    ContainerHandle, ContainerInfo, Error, ErrorKind, ExecOptions, Image, LogLine, Status, Stream,
 };
 use std::io::Write;
 use std::time::Duration;
@@ -64,7 +64,13 @@ pub fn inspect(target: &str) -> i32 {
     0
 }
 
-pub fn logs(target: &str, follow: bool) -> i32 {
+fn log_batch<'a>(lines: &'a [LogLine], tail: &mut Option<usize>) -> &'a [LogLine] {
+    // Only the first read is history, even if it was empty.
+    let skip = tail.take().map_or(0, |n| lines.len().saturating_sub(n));
+    &lines[skip..]
+}
+
+pub fn logs(target: &str, follow: bool, mut tail: Option<usize>) -> i32 {
     let handle = match ContainerHandle::get(target) {
         Ok(h) => h,
         Err(e) => return report(&e),
@@ -83,7 +89,7 @@ pub fn logs(target: &str, follow: bool) -> i32 {
             Ok(l) => l,
             Err(e) => return report(&e),
         };
-        for line in &lines {
+        for line in log_batch(&lines, &mut tail) {
             let _ = match line.stream {
                 Stream::Stdout => std::io::stdout().write_all(line.log.as_bytes()),
                 Stream::Stderr => std::io::stderr().write_all(line.log.as_bytes()),
@@ -367,4 +373,39 @@ fn human_duration(secs: u64) -> String {
 /// The container tables: cells separated by three spaces.
 pub(crate) fn print_table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) {
     crate::table::print_table(header, rows, "   ");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use podbag::LogFollower;
+    use podbag::shim::logbook::{LOG_FILE_LIMIT, LogWriter};
+
+    #[test]
+    fn tail_limits_only_the_saved_log_lines() -> Result<(), Box<dyn std::error::Error>> {
+        for (mut tail, expected) in [
+            (None, "one\ntwo\nthree\n"),
+            (Some(5), "one\ntwo\nthree\n"),
+            (Some(2), "two\nthree\n"),
+            (Some(0), ""),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let mut writer = LogWriter::open(tmp.path(), LOG_FILE_LIMIT)?;
+            writer.write(Stream::Stdout, b"one\n")?;
+            writer.write(Stream::Stderr, b"two\n")?;
+            writer.write(Stream::Stdout, b"three\n")?;
+            let mut follower = LogFollower::new(tmp.path());
+            let mut read = || -> podbag::Result<String> {
+                Ok(log_batch(&follower.next_lines()?, &mut tail)
+                    .iter()
+                    .map(|line| line.log.as_str())
+                    .collect())
+            };
+            assert_eq!(read()?, expected);
+            writer.write(Stream::Stdout, b"four\n")?;
+            assert_eq!(read()?, "four\n");
+            assert_eq!(read()?, "");
+        }
+        Ok(())
+    }
 }

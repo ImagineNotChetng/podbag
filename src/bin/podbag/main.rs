@@ -971,8 +971,9 @@ fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Inspect { container: c } => container::inspect(&c),
         Cmd::Logs {
             follow,
+            tail,
             container: c,
-        } => container::logs(&c, follow),
+        } => container::logs(&c, follow, tail),
         Cmd::Rm {
             force,
             volumes,
